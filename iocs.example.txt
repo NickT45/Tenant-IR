@@ -1,0 +1,18 @@
+# Example indicator list for: ./TenantIR_Script_v1.ps1 -Since 2026-11-26 -IocFile ./iocs.txt
+# One indicator per line. Lines starting with # are ignored.
+# IP addresses are also treated as -SuspectIps (sign-in lookups and audit matching).
+# Everything else is searched for in audit events, apps, service principals and saved runbook code.
+# These are documentation-range placeholders, not real indicators.
+
+203.0.113.9
+198.51.100.0
+2001:db8::1
+
+# Object ID, app ID or UPN confirmed as attacker-controlled
+11111111-2222-3333-4444-555555555555
+attacker@example.com
+
+# Domains, URLs, names or hashes seen in the attack
+evil.example.net
+https://evil.example.net/payload.ps1
+Backup Sync Helper
