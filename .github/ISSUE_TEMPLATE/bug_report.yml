@@ -1,0 +1,54 @@
+name: Bug report
+description: The script failed, printed something wrong, or missed something it should have caught.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not paste tenant IDs, customer names, IP addresses, object IDs, UPNs, secrets or runbook code.** Replace them with placeholders such as `<tenant-id>` or `203.0.113.9`.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you run, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: dropdown
+    id: section
+    attributes:
+      label: Which part of the script?
+      options:
+        - 1. Context
+        - 2. Entra applications, consent, recycle bin
+        - 3. Entra audit log and sign-ins
+        - 4. Azure RBAC
+        - 5. Azure resources and candidate resource groups
+        - 6. Key Vaults
+        - 7. Automation accounts and runbooks
+        - 8. Tenant policies
+        - 9. Indicators of compromise
+        - 10. Remediation
+        - Setup, parameters or output files
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: Command you ran
+      description: Include the switches, with any real values replaced.
+      placeholder: ./TenantIR_Script.ps1 -Since 2026-11-26 -SuspectIps <ip>
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Error or relevant output
+      description: The exact error text, or the contents of `errors.txt`, with sensitive values removed.
+      render: text
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment and permissions
+      description: Cloud Shell (PowerShell) or other, and the Entra and Azure roles of the account you ran it as.
