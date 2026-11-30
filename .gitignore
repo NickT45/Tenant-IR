@@ -1,0 +1,5 @@
+TenantIR_*/
+*.zip
+*.csv
+errors.txt
+transcript.txt
