@@ -9,8 +9,8 @@ Run it once per tenant. It collects evidence into a zip and prints what looks wr
 ## Safety model
 
 - **Read-only by default.** With no switches it changes nothing.
-- **Cleanup is opt-in.** Four switches (below) make changes, and each asks you to type a confirmation word first.
-- **Judgment calls are never automated.** Deleting apps, revoking consent, deleting runbooks, removing Key Vault policies and deleting individual resources are written to `suggested_remediation.ps1` as commented-out commands. Nothing in that file has been run.
+- **Cleanup is opt-in.** Four switches (below) make changes, and each asks you to type a confirmation word first. Deleting resources works only from principals you named in `-SuspectIds`.
+- **Judgment calls are never automated.** Deleting apps, revoking consent, deleting runbooks and removing Key Vault policies are written to `suggested_remediation.ps1` as commented-out commands. Nothing in that file has been run. Resource deletions are written there too unless you pass `-DeleteMaliciousResources`.
 - **Runbook code is saved as text and never executed.**
 - **Disabled subscriptions are reported only.** They are read-only, so nothing can be deleted there until they are reactivated.
 
@@ -23,7 +23,7 @@ Run it once per tenant. It collects evidence into a zip and prints what looks wr
 | Global Reader, or Security Reader plus Reports Reader | Entra audit log, sign-ins, policies |
 | Reader on every subscription | Inventory, change history, role assignments |
 | Owner or User Access Administrator | Only for `-RemoveRootAssignments` |
-| Contributor or Owner | Only for `-DeleteResourceGroups` |
+| Contributor or Owner | Only for `-DeleteMaliciousResources` (deleting resources and groups, writing the review tag) |
 | Global Administrator | Only for `-ElevateAccess` (root-scope visibility) |
 
 If a section lacks permission, it prints the error and the script continues with the next section.
@@ -48,15 +48,15 @@ If a section lacks permission, it prints the error and the script continues with
 | `-Since` | Start of the incident window (UTC). Default: 14 days ago |
 | `-SuspectIps` | Known attacker IPs. Enables sign-in lookups and audit matching |
 | `-SuspectIds` | Object IDs, app IDs or UPNs you confirmed as attacker-controlled. Anything they created is treated as attacker-created |
-| `-GroupPatterns` | Resource group name patterns to treat as candidates, for example `'rg-k*','rg-claude*'` |
-| `-ProtectedGroups` | Group names the script must never delete |
+| `-GroupPatterns` | Resource group name patterns to report as candidates, for example `'rg-k*','rg-claude*'`. Reporting only: a group is deleted only if it is empty and held suspect-created resources |
+| `-ProtectedGroups` | Group names the script must never delete. Nothing inside them is deleted either. If one holds suspect-created resources it is only tagged for review |
 | `-TreatNewPrincipalsAsSuspect` | Treats every app and service principal created in the window as a suspect creator. Off by default, because legitimate onboarding creates new principals too |
 | `-TimeZoneId` | Display time zone. Default `America/New_York` |
 | `-IocFile` | Text file of indicators, one per line (`#` starts a comment). IP addresses are also added to `-SuspectIps`. Everything else (object IDs, UPNs, domains, URLs, hashes, app names) is searched for and reported, but never drives remediation. See `iocs.example.txt` |
 | `-MaxAuditPages` | Audit log page cap (500 events per page). Default 40 |
 | `-ElevateAccess` | Gives your account User Access Administrator at `/` so root-scope assignments can be read. Asks you to type `ELEVATE` |
 | `-RemoveRootAssignments` | Removes root-scope assignments flagged REMOVE. Asks you to type `REMOVE` |
-| `-DeleteResourceGroups` | Deletes candidate resource groups in Enabled subscriptions, then purges soft-deleted Foundry accounts. Asks you to type `DELETE` |
+| `-DeleteMaliciousResources` | Deletes resources created by principals in `-SuspectIds`, then deletes each affected resource group only if it is now empty, and tags every group that still holds other resources `TenantIR-Review`. Also purges the soft-deleted Foundry accounts it deleted. Asks you to type `DELETE`. Old name `-DeleteResourceGroups` still works as an alias, but it no longer deletes groups that still contain resources |
 | `-RemoveElevationWhenDone` | Removes your own elevation at the end |
 
 ## What it checks
@@ -67,7 +67,7 @@ If a section lacks permission, it prints the error and the script continues with
 | 2 | Entra apps and consent | Apps and service principals created in the window, third-party apps, credentials added in the window, OAuth consent grants, application permissions, recycle bin, privileged directory role members |
 | 3 | Audit log | Add or update apps, credentials, consent, role changes, policy changes, MFA and password events, deletes, activity from suspect IPs, successful sign-ins from suspect IPs |
 | 4 | Azure RBAC | Assignments at the tenant root `/`, new assignments in the window, orphaned principals, service principals holding Owner, Contributor or User Access Administrator |
-| 5 | Resources | Resources created in the window and who created them, candidate attacker resource groups, suspect resources inside legitimate groups, Foundry and Cognitive Services accounts, soft-deleted accounts |
+| 5 | Resources | Resources created in the window and who created them, candidate attacker resource groups, resources created by `-SuspectIds` principals and the planned outcome for each group, Foundry and Cognitive Services accounts, soft-deleted accounts |
 | 6 | Key Vaults | Access policies naming suspect or unresolvable principals, recent management operations |
 | 7 | Automation | Runbooks created or modified in the window (code saved), jobs, webhooks, schedules, shared resources, identity roles, activity log |
 | 8 | Tenant policies | Default app management policy (are password restrictions weakened), Conditional Access policies modified in the window or not enabled |
@@ -111,7 +111,7 @@ Notes on how to read it:
 
 **Pass 1: assess.** Run with `-Since` only. Read the summary and the creators table. Note which apps, service principals and IPs are attacker-controlled. Compare unknown IPs in "who changed applications and roles" against the customer's known office and VPN addresses.
 
-**Pass 2: scope.** Re-run with `-SuspectIps` and `-SuspectIds` (and `-GroupPatterns` if the attacker used a naming pattern). Check that `candidate_resource_groups.csv` contains only attacker groups. Add anything legitimate to `-ProtectedGroups`.
+**Pass 2: scope.** Re-run with `-SuspectIps` and `-SuspectIds` (and `-GroupPatterns` if the attacker used a naming pattern). Check `malicious_resources.csv` (everything a suspect created, and whether it is eligible for deletion) and `malicious_resource_group_plan.csv` (what will happen to each group). Add anything legitimate to `-ProtectedGroups`.
 
 **Pass 3: cut the root access.** A Global Admin runs this. If root scope still cannot be read afterward, restart Cloud Shell and run it again without `-ElevateAccess`:
 
@@ -119,11 +119,20 @@ Notes on how to read it:
 ./TenantIR_Script.ps1 -Since 2026-11-26 -SuspectIds <ids> -ElevateAccess -RemoveRootAssignments -RemoveElevationWhenDone
 ```
 
-**Pass 4: delete attacker resource groups.**
+**Pass 4: delete malicious resources, then clean up the groups.**
 
 ```powershell
-./TenantIR_Script.ps1 -Since 2026-11-26 -SuspectIds <ids> -GroupPatterns 'rg-k*' -DeleteResourceGroups
+./TenantIR_Script.ps1 -Since 2026-11-26 -SuspectIds <ids> -DeleteMaliciousResources
 ```
+
+What this pass does, in order:
+
+1. Shows every resource it will delete, every resource it will skip (and why), and the predicted outcome for each group. You type `DELETE` to continue.
+2. Saves `deleted_resources_inventory.csv` and `deleted_resources_snapshot.json` (full properties) before anything is removed.
+3. Deletes the resources in up to four passes, so a dependency (a network interface in use by a VM) is retried once the resource using it is gone. Results go to `resource_deletion_results.csv`.
+4. Re-counts each affected group live. If it is empty, the group is deleted. If anything remains, the group is left in place and tagged `TenantIR-Review` with the date and counts, and listed in `groups_flagged_for_review.csv`.
+
+A resource counts as malicious only if Resource Graph change history shows a principal named in `-SuspectIds` created it. `-TreatNewPrincipalsAsSuspect`, IOC findings and `-GroupPatterns` never make something eligible. Give both the object ID and the UPN or app ID of each suspect, because change history records the creator in different forms.
 
 **Then handle the manual items** from `suggested_remediation.ps1` and the checklist below, one at a time.
 
@@ -143,14 +152,16 @@ Everything lands in `$HOME/TenantIR_<tenantId>_<timestamp>/` and is zipped next 
 | `signins_from_suspect_ips.csv` | Sign-ins from `-SuspectIps` (ErrorCode 0 is success) |
 | `rbac_root_scope.csv`, `rbac_all_subscriptions.csv` | Role assignments with flags |
 | `resources_created_in_window.csv`, `resource_creators.csv` | Creates and who made them |
-| `candidate_resource_groups.csv`, `resources_to_review_in_other_groups.csv` | Deletion candidates, and suspect resources inside legitimate groups |
+| `candidate_resource_groups.csv`, `resources_to_review_in_other_groups.csv` | Groups matching `-GroupPatterns` or created by suspects (report only), and suspect resources inside other groups |
+| `malicious_resources.csv`, `malicious_resource_group_plan.csv` | Every resource created by a `-SuspectIds` principal with its eligibility, and the predicted outcome per group |
 | `cognitive_foundry_accounts.csv`, `cognitive_soft_deleted.csv` | Foundry and Cognitive Services accounts |
 | `keyvault_access_policies.csv`, `keyvault_activity_in_window.csv` | Key Vault findings |
 | `automation_<account>_*.csv`, `runbook_<account>_<name>.txt` | Runbooks, jobs, activity log, saved code |
 | `default_app_management_policy.json`, `conditional_access_policies.csv/json` | Tenant policy snapshots |
 | `ioc_findings.csv` | Every indicator finding with severity, MITRE technique, time, actor and detail |
 | `risk_detections.csv`, `app_high_risk_permissions.csv` | Identity Protection detections, and apps holding high-impact application permissions |
-| `deleted_groups_inventory.csv` | Created only when groups are deleted: what was inside them |
+| `deleted_resources_inventory.csv`, `deleted_resources_snapshot.json`, `resource_deletion_results.csv` | Created only with `-DeleteMaliciousResources`: what was deleted, its full properties, and the result for each resource |
+| `resource_group_outcomes.csv`, `groups_flagged_for_review.csv` | Created only with `-DeleteMaliciousResources`: deleted, tagged, skipped or failed for each affected group, and the ones needing a person |
 | `errors.txt` | Sections that failed |
 
 **Handle the zip as sensitive.** It can contain runbook code and identifiers. Download it, then delete it from Cloud Shell:
@@ -191,12 +202,16 @@ Cloud Shell storage can be reached by anyone with access to that storage account
 | Resource creates are missing | Resource Graph change history covers about 14 days. Older activity needs the activity log |
 | Creation dates blank on groups | The activity log only keeps 90 days, and some groups predate it |
 | Many "UNRESOLVED" creators | Deleted principals or principals in another tenant. Check the recycle bin file and the audit log for who deleted them |
-| Cloud Shell timed out mid-run | Re-run. Each run writes to its own folder. A timeout during deletion is safe to repeat: already-deleted groups simply no longer appear |
+| Cloud Shell timed out mid-run | Re-run. Each run writes to its own folder. A timeout during deletion is safe to repeat: already-deleted resources and groups are reported as gone |
 
 ## Known limitations
 
 - Version 1 has not been validated against a live tenant.
 - Change history is limited to about 14 days, and the activity log to 90.
+- **Resource deletion is permanent and has not been tested against a live tenant.** Run it first on a test tenant, and read `malicious_resources.csv` before you type `DELETE`.
+- Only resources created within about 14 days (the change-history limit) can be identified as suspect-created. Older attacker resources are not detected and their groups are not touched.
+- Child resources that Resource Graph does not list (for example a subnet or an extension on a legitimate parent) are skipped and reported, not deleted. Deleting a parent removes its children.
+- Group emptiness is checked live with `az resource list` after the deletes. Resource Graph can lag by minutes, so the plan shown before deletion is a prediction only.
 - It does not read per-user MFA state, mailbox rules or Exchange audit data, so check those separately for compromised users. Inbox-rule forwarding, a common post-compromise indicator, is therefore not detected.
 - IOC rules are heuristics over data the script can reach. They find known techniques and your supplied indicators, and do not cover techniques with no audit trail.
 - A Conditional Access policy flagged as modified needs a manual diff. The script exports current settings, and the audit-log JSON holds the before and after.
