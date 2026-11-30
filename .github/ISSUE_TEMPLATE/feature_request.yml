@@ -1,0 +1,42 @@
+name: Feature request
+description: Suggest a new check, indicator, output or option.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The script is read-only by default, and anything that changes a tenant must be opt-in with a typed confirmation. Requests that fit that model are easiest to take on.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Describe the attack technique, evidence gap or workflow pain you ran into.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What should the script do?
+      description: What should it check or output, and where would the data come from (Graph, Resource Graph, activity log)?
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - New indicator of compromise detection
+        - New evidence collection
+        - Output or reporting
+        - New parameter or switch
+        - Remediation (opt-in only)
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: references
+    attributes:
+      label: References
+      description: Links to a Microsoft doc, MITRE ATT&CK technique or incident write-up, if any.
