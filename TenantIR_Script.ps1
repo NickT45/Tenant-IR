@@ -23,11 +23,14 @@
        federated domains, trusted named locations, Azure defence-evasion operations, GPU/large VMs, suspicious runbook
        code, and matches against your own indicator list (-IocFile). Results: ioc_findings.csv, each tagged with a
        severity and a MITRE ATT&CK technique.
-    10 Optional remediation (each needs a typed confirmation): remove root-scope assignments, delete candidate
-       resource groups and purge soft-deleted Foundry accounts, remove your own elevation
+    10 Optional remediation (each needs a typed confirmation): remove root-scope assignments; delete resources created
+       by principals you named in -SuspectIds, then delete any resource group left empty and tag every group that still
+       holds other resources (TenantIR-Review) for review; purge the soft-deleted Foundry accounts it deleted; remove
+       your own elevation
 
   It never runs, deletes or disables anything unless you pass a switch. Items that need judgment (apps, grants,
-  runbooks, Key Vault policies, individual resources) are written to suggested_remediation.ps1 as COMMENTED commands.
+  runbooks, Key Vault policies) are written to suggested_remediation.ps1 as COMMENTED commands. So are resource deletions,
+  unless you pass -DeleteMaliciousResources.
 
 .PARAMETER Since
   Start of the incident window. Date or ISO time, interpreted as UTC. Default: 14 days ago.
@@ -36,8 +39,10 @@
 .PARAMETER SuspectIps      IPs known to be attacker infrastructure. Enables sign-in and audit matching.
 .PARAMETER SuspectIds      Object IDs, app IDs or UPNs you have confirmed as attacker-controlled or compromised.
                            Resources and groups created by these are treated as attacker-created.
-.PARAMETER GroupPatterns   Resource group name patterns to treat as candidates, for example 'rg-k*','rg-claude*'.
-.PARAMETER ProtectedGroups Resource group names that must never be deleted by this script.
+.PARAMETER GroupPatterns   Resource group name patterns to report as candidates, for example 'rg-k*','rg-claude*'. Reporting only:
+                           a group is deleted only when it is empty and held resources created by a suspect.
+.PARAMETER ProtectedGroups Resource group names that must never be deleted. Nothing inside them is deleted either; a protected
+                           group that holds suspect-created resources is only tagged for review.
 .PARAMETER TreatNewPrincipalsAsSuspect
                            Treat every app and service principal created in the window as a suspect creator.
                            Review the report first: legitimate onboarding creates new principals too.
@@ -46,7 +51,12 @@
                            for in the audit log, applications, service principals and saved runbook code.
 .PARAMETER ElevateAccess   Gives your account User Access Administrator at "/" (needs Global Administrator).
 .PARAMETER RemoveRootAssignments   Removes flagged root-scope assignments (suspect, orphaned, or service principals with Owner/Contributor/UAA).
-.PARAMETER DeleteResourceGroups    Deletes candidate resource groups in Enabled subscriptions after you type DELETE.
+.PARAMETER DeleteMaliciousResources
+                           (Alias: DeleteResourceGroups.) Deletes resources that change history shows were created by a principal
+                           you named in -SuspectIds. -TreatNewPrincipalsAsSuspect never qualifies. Then, for each resource group that
+                           held such resources: deletes the group only if it is now empty, otherwise leaves it and tags it
+                           TenantIR-Review. Skips protected, locked and managed groups and non-Enabled subscriptions. Saves an
+                           inventory and snapshot first. Asks you to type DELETE.
 .PARAMETER RemoveElevationWhenDone Removes your own User Access Administrator assignment at "/" at the end.
 
 .EXAMPLE
@@ -56,10 +66,10 @@
 .EXAMPLE
   ./TenantIR_Script.ps1 -Since 2026-11-26 -ElevateAccess -RemoveRootAssignments -RemoveElevationWhenDone
 .EXAMPLE
-  ./TenantIR_Script.ps1 -Since 2026-11-26 -SuspectIds <ids> -GroupPatterns 'rg-k*' -DeleteResourceGroups
+  ./TenantIR_Script.ps1 -Since 2026-11-26 -SuspectIds <ids> -DeleteMaliciousResources
 
   Permissions: Global Reader (or Security Reader + Reports Reader) for Entra data; Reader on subscriptions;
-  Owner or User Access Administrator for role removal; Contributor/Owner for resource group deletion.
+  Owner or User Access Administrator for role removal; Contributor/Owner for -DeleteMaliciousResources (deleting resources and groups, writing tags).
   Sections that lack permission report the error and the script continues.
 #>
 [CmdletBinding()]
@@ -75,7 +85,8 @@ param(
   [switch]$TreatNewPrincipalsAsSuspect,
   [switch]$ElevateAccess,
   [switch]$RemoveRootAssignments,
-  [switch]$DeleteResourceGroups,
+  [Alias('DeleteResourceGroups')]
+  [switch]$DeleteMaliciousResources,
   [switch]$RemoveElevationWhenDone
 )
 
@@ -96,6 +107,8 @@ $State = @{
   SiRows    = @()
   Apps      = @()
   Sps       = @()
+  Mal       = @()
+  MalGroups = @()
 }
 
 # ---------------- setup ----------------
@@ -520,7 +533,53 @@ Invoke-Section '5. Azure resources created in the window and candidate resource 
   Write-Host "Individual resources created by suspects inside OTHER (legitimate) groups: $($partRows.Count)  - review, do not delete the group" -ForegroundColor Yellow
   $partRows | Format-Table CreatedLocal, rg, rtype, Creator -AutoSize -Wrap
   Save-Csv 'resources_to_review_in_other_groups' ($partRows | Select-Object CreatedLocal, subscriptionId, rg, rtype, id, Creator)
-  foreach ($p in $partRows) { $State.Sug.Add("# az resource delete --ids `"$($p.id)`"   # created by suspect $($p.Creator) at $($p.CreatedLocal)") }
+
+  # "Malicious" = created by a principal you named in -SuspectIds, per Resource Graph change history. The broad
+  # -TreatNewPrincipalsAsSuspect heuristic never qualifies. Deletion happens only in section 10, behind -DeleteMaliciousResources.
+  $malAll = @($chg | Where-Object { $State.Flagged["$($_.changedBy)".ToLower()] -eq 'SuspectIds parameter' -and $_.id -match '/providers/' -and $_.id -notmatch '/providers/Microsoft\.Authorization/' -and $_.id -notmatch "'" -and $_.rtype -notlike '*/resourcegroups' } | Sort-Object id -Unique)
+  $present = @{}
+  for ($i = 0; $i -lt $malAll.Count; $i += 100) {
+    $chunk = @($malAll[$i..([Math]::Min($i + 99, $malAll.Count - 1))])
+    $idList = ($chunk | ForEach-Object { "'$($_.id)'" }) -join ','
+    foreach ($r in @(Invoke-ArgQuery "resources | where id in~ ($idList) | project id")) { $present["$($r.id)".ToLower()] = 1 }
+  }
+  $managed = @{}; $rgExists = @{}
+  foreach ($g in $rgs) { $gk = "$($g.subscriptionId)/$($g.name)".ToLower(); $rgExists[$gk] = $true; if ($g.managedBy) { $managed[$gk] = $true } }
+  $malRows = foreach ($m in $malAll) {
+    $k = "$($m.subscriptionId)/$($m.rg)".ToLower()
+    $skip = @()
+    if (-not $present.ContainsKey("$($m.id)".ToLower())) { $skip += 'not found in Resource Graph (already deleted, or a child of another resource)' }
+    if ($stateOf[$m.subscriptionId] -ne 'Enabled') { $skip += 'subscription not Enabled (read-only)' }
+    if ($ProtectedGroups -contains $m.rg) { $skip += 'protected group' }
+    if ($locked[$k]) { $skip += 'locked group' }
+    if ($managed[$k]) { $skip += 'managed group' }
+    [pscustomobject]@{ Eligible = ($skip.Count -eq 0); SkipReason = ($skip -join '; '); Subscription = $subName[$m.subscriptionId]; SubId = $m.subscriptionId; State = $stateOf[$m.subscriptionId]; RG = $m.rg; Type = $m.rtype; Id = $m.id; Creator = $m.Creator; CreatedLocal = $m.CreatedLocal }
+  }
+  $State.Mal = @($malRows | Where-Object { $_ })   # not @($malRows): @($null) would be a one-element array
+  $State.MalGroups = @($State.Mal | Group-Object { "$($_.SubId)/$($_.RG)".ToLower() } | Where-Object { $rgExists.ContainsKey($_.Name) } | ForEach-Object {
+    $f = $_.Group | Select-Object -First 1
+    $k = $_.Name
+    $nElig = @($_.Group | Where-Object { $_.Eligible }).Count
+    $tot = [int]$counts[$k]
+    $prot = ($ProtectedGroups -contains $f.RG)
+    $pred = if ($f.State -ne 'Enabled') { 'SKIP (subscription not Enabled)' }
+            elseif ($prot -or $managed[$k]) { 'TAG ONLY (protected or managed group)' }
+            elseif ($locked[$k]) { 'TAG FOR REVIEW (group is locked)' }
+            elseif ($tot -le $nElig) { 'DELETE (will be empty)' }
+            else { 'TAG FOR REVIEW (other resources remain)' }
+    [pscustomobject]@{ Subscription = $f.Subscription; SubId = $f.SubId; State = $f.State; RG = $f.RG; MaliciousResources = $_.Group.Count; Eligible = $nElig; ResourcesNow = $tot; Protected = $prot; Locked = [bool]$locked[$k]; Managed = [bool]$managed[$k]; Prediction = $pred }
+  })
+  Write-Host "`nSUSPECT-CREATED resources (created by -SuspectIds principals): $($State.Mal.Count); eligible for deletion with -DeleteMaliciousResources: $(@($State.Mal | Where-Object { $_.Eligible }).Count)" -ForegroundColor Yellow
+  $State.Mal | Sort-Object Subscription, RG, Type | Format-Table Eligible, RG, Type, Creator, SkipReason -AutoSize -Wrap
+  Save-Csv 'malicious_resources' $State.Mal
+  Write-Host "Resource groups that held such resources: $($State.MalGroups.Count). Predicted outcome of -DeleteMaliciousResources (re-checked live when it runs):" -ForegroundColor Yellow
+  $State.MalGroups | Sort-Object Subscription, RG | Format-Table Subscription, RG, MaliciousResources, Eligible, ResourcesNow, Prediction -AutoSize -Wrap
+  Save-Csv 'malicious_resource_group_plan' $State.MalGroups
+  foreach ($m in @($State.Mal | Where-Object { $_.Eligible })) { $State.Sug.Add("# az resource delete --ids `"$($m.Id)`"   # created by suspect $($m.Creator) at $($m.CreatedLocal)") }
+  foreach ($g in $State.MalGroups) {
+    if ($g.Prediction -like 'DELETE*') { $State.Sug.Add("# az group delete --subscription $($g.SubId) --name $($g.RG) --yes   # ONLY if the group is empty after the resource deletes above") }
+    elseif ($g.Prediction -like 'TAG*') { $State.Sug.Add("# az tag update --resource-id /subscriptions/$($g.SubId)/resourceGroups/$($g.RG) --operation Merge --tags `"TenantIR-Review=Suspect-created resources found; review before use or deletion`"") }
+  }
 
   $cog = @(Invoke-ArgQuery "resources | where type =~ 'microsoft.cognitiveservices/accounts' | project name, resourceGroup, subscriptionId, kind, location, sku=tostring(sku.name)")
   Save-Csv 'cognitive_foundry_accounts' $cog
@@ -539,6 +598,9 @@ Invoke-Section '5. Azure resources created in the window and candidate resource 
   $State.Find['Candidate resource groups']            = $State.Cand.Count
   $State.Find['  of which in non-Enabled subscriptions'] = @($State.Cand | Where-Object { $_.State -ne 'Enabled' }).Count
   $State.Find['Suspect resources in legitimate groups'] = $partRows.Count
+  $State.Find['Suspect-created resources (-SuspectIds)'] = $State.Mal.Count
+  $State.Find['  eligible for -DeleteMaliciousResources'] = @($State.Mal | Where-Object { $_.Eligible }).Count
+  $State.Find['Groups that held suspect-created resources'] = $State.MalGroups.Count
   $State.Find['Foundry/Cognitive accounts (total)']   = $cog.Count
 }
 
@@ -890,7 +952,7 @@ Invoke-Section '9. Indicators of compromise (read-only detections)' {
 
 # =====================================================================
 Invoke-Section '10. Remediation (only with switches)' {
-  if (-not ($RemoveRootAssignments -or $DeleteResourceGroups -or $RemoveElevationWhenDone)) {
+  if (-not ($RemoveRootAssignments -or $DeleteMaliciousResources -or $RemoveElevationWhenDone)) {
     Write-Host "No remediation switches passed. Nothing was changed."
     return
   }
@@ -905,31 +967,117 @@ Invoke-Section '10. Remediation (only with switches)' {
     $rv = @($State.Root | Where-Object { $_.Flag -like 'REVIEW*' })
     if ($rv.Count -gt 0) { Write-Host "Root-scope assignments left for MANUAL review (elevated users):"; $rv | Format-Table Principal, Role -AutoSize }
   }
-  if ($DeleteResourceGroups) {
-    $del = @($State.Cand | Where-Object { $_.State -eq 'Enabled' -and -not $_.Locked })
-    $skip = @($State.Cand | Where-Object { $_.State -ne 'Enabled' -or $_.Locked })
-    Write-Host "`nResource groups to DELETE (with everything inside): $($del.Count)   Skipped (disabled subscription or locked): $($skip.Count)" -ForegroundColor Yellow
-    $del | Sort-Object Subscription, RG | Format-Table Subscription, RG, Resources, Reason -AutoSize -Wrap
-    $inv = Join-Path $Out 'deleted_groups_inventory.csv'
-    if ($del.Count -gt 0) {
-      $c = Read-Host "Type DELETE to permanently delete these $($del.Count) resource groups"
+  if ($DeleteMaliciousResources) {
+    $elig  = @($State.Mal | Where-Object { $_.Eligible })
+    $skipM = @($State.Mal | Where-Object { -not $_.Eligible })
+    if ($TreatNewPrincipalsAsSuspect) { Write-Host "`nNote: -TreatNewPrincipalsAsSuspect does not widen deletion. Only principals named in -SuspectIds count as malicious." -ForegroundColor Yellow }
+    if ($SuspectIds.Count -eq 0) { Write-Host "`nNo -SuspectIds were given, so no resource is classed as malicious. Nothing to delete." -ForegroundColor Yellow }
+    Write-Host "`nResources to DELETE (created by -SuspectIds principals): $($elig.Count)   Skipped: $($skipM.Count)" -ForegroundColor Yellow
+    $elig | Sort-Object Subscription, RG, Type | Format-Table Subscription, RG, Type, Creator, CreatedLocal -AutoSize -Wrap
+    if ($skipM.Count -gt 0) { Write-Host "Skipped, with reasons:"; $skipM | Format-Table RG, Type, SkipReason -AutoSize -Wrap }
+    Write-Host "Resource groups that held these resources (the outcome is re-checked live after the deletes):" -ForegroundColor Yellow
+    $State.MalGroups | Sort-Object Subscription, RG | Format-Table Subscription, RG, MaliciousResources, ResourcesNow, Prediction -AutoSize -Wrap
+    if ($elig.Count -gt 0 -or $State.MalGroups.Count -gt 0) {
+      $c = Read-Host "Type DELETE to permanently delete these $($elig.Count) resources, delete groups left empty, and tag groups that still hold other resources for review"
       if ($c -ceq 'DELETE') {
-        $names = ($del.RG | ForEach-Object { "'$_'" }) -join ','
-        Invoke-ArgQuery "resources | where resourceGroup in~ ($names) | project subscriptionId, resourceGroup, name, type, location, id" | Export-Csv $inv -NoTypeInformation
-        foreach ($t in $del) { az group delete --subscription $t.SubId --name $t.RG --yes --no-wait; Write-Host "Queued: $($t.Subscription) / $($t.RG)" }
-        for ($i = 1; $i -le 20; $i++) {
-          Start-Sleep -Seconds 30
-          $left = @(Invoke-ArgQuery "resourcecontainers | where type =~ 'microsoft.resources/subscriptions/resourcegroups' | where name in~ ($names) | project name")
-          Write-Host "Check ${i}: $($left.Count) group(s) remaining"
-          if ($left.Count -eq 0) { break }
+        # Evidence first: inventory and a full property snapshot of everything about to be deleted.
+        if ($elig.Count -gt 0) {
+          Save-Csv 'deleted_resources_inventory' $elig
+          $snap = @()
+          for ($i = 0; $i -lt $elig.Count; $i += 100) {
+            $chunk = @($elig[$i..([Math]::Min($i + 99, $elig.Count - 1))])
+            $idList = ($chunk | ForEach-Object { "'$($_.Id)'" }) -join ','
+            $snap += @(Invoke-ArgQuery "resources | where id in~ ($idList)")
+          }
+          $snap | ConvertTo-Json -Depth 12 | Set-Content (Join-Path $Out 'deleted_resources_snapshot.json')
+          Write-Host "Saved an inventory and a property snapshot of $($snap.Count) resource(s) before deleting."
         }
-        foreach ($s in @($State.Subs | Where-Object { $_.state -eq 'Enabled' })) {
-          $d = az cognitiveservices account list-deleted --subscription $s.id -o json 2>$null | ConvertFrom-Json
-          foreach ($a in @($d)) {
-            $rgName = ($a.id -split '/resourceGroups/')[1].Split('/')[0]
-            if ($del.RG -contains $rgName) { az cognitiveservices account purge --subscription $s.id --name $a.name --resource-group $rgName --location $a.location; Write-Host "Purged: $($a.name)" }
+
+        # Delete in passes. Dependencies (a NIC in use by a VM, for example) fail on the first pass and succeed once the
+        # dependent resource is gone, so retry until a pass makes no progress.
+        $results = @{}; $lastErr = @{}
+        $pending = @($elig | Sort-Object { $_.Id.Length } -Descending)
+        for ($pass = 1; $pass -le 4 -and $pending.Count -gt 0; $pass++) {
+          Write-Host "Delete pass ${pass}: $($pending.Count) resource(s)"
+          $failed = @()
+          foreach ($r in $pending) {
+            $err = (az resource delete --ids $r.Id 2>&1 | Out-String).Trim()
+            if ($LASTEXITCODE -eq 0) { $results[$r.Id] = 'Deleted'; Write-Host "  Deleted: $($r.Type)  $($r.Id)" }
+            elseif ($err -match 'ResourceNotFound|ResourceGroupNotFound|could not be found|was not found') { $results[$r.Id] = 'Already gone' }
+            else { $failed += $r; $lastErr[$r.Id] = $err }
+          }
+          $progress = ($failed.Count -lt $pending.Count)
+          $pending = @($failed)
+          if (-not $progress) { break }
+        }
+        foreach ($r in $pending) {
+          $msg = "$($lastErr[$r.Id])"; if ($msg.Length -gt 200) { $msg = $msg.Substring(0, 200) + '...' }
+          $results[$r.Id] = "FAILED: $msg"
+        }
+        $resRows = foreach ($r in $elig) { [pscustomobject]@{ Subscription = $r.Subscription; RG = $r.RG; Type = $r.Type; Id = $r.Id; Result = $results[$r.Id] } }
+        Save-Csv 'resource_deletion_results' $resRows
+        $nDel = @($resRows | Where-Object { $_.Result -eq 'Deleted' }).Count
+        $nFail = @($resRows | Where-Object { $_.Result -like 'FAILED*' }).Count
+        Write-Host "Resources deleted: $nDel   already gone: $(@($resRows | Where-Object { $_.Result -eq 'Already gone' }).Count)   failed: $nFail" -ForegroundColor $(if ($nFail -gt 0) { 'Red' } else { 'Green' })
+        if ($nFail -gt 0) { $resRows | Where-Object { $_.Result -like 'FAILED*' } | Format-Table RG, Type, Result -AutoSize -Wrap }
+        $State.Find['Suspect resources deleted'] = $nDel
+        $State.Find['Suspect resource deletions that FAILED'] = $nFail
+
+        # A soft-deleted Foundry / Cognitive Services account keeps its name reserved. Purge only the ones this run just deleted.
+        $delCog = @($elig | Where-Object { $results[$_.Id] -eq 'Deleted' -and $_.Type -like 'microsoft.cognitiveservices/accounts' })
+        if ($delCog.Count -gt 0) {
+          foreach ($sub in @($State.Subs | Where-Object { $_.state -eq 'Enabled' })) {
+            $d = az cognitiveservices account list-deleted --subscription $sub.id -o json 2>$null | ConvertFrom-Json
+            foreach ($a in @($d)) {
+              $rgName = ($a.id -split '/resourceGroups/')[1].Split('/')[0]
+              if (@($delCog | Where-Object { $_.SubId -eq $sub.id -and $_.RG -eq $rgName -and (($_.Id -split '/')[-1] -eq $a.name) }).Count -gt 0) {
+                az cognitiveservices account purge --subscription $sub.id --name $a.name --resource-group $rgName --location $a.location
+                Write-Host "Purged soft-deleted account: $($a.name)"
+              }
+            }
           }
         }
+
+        # Resource groups: delete only if empty now; otherwise leave the group and tag it for review.
+        $when = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
+        $outc = @()
+        foreach ($g in $State.MalGroups) {
+          $rid = "/subscriptions/$($g.SubId)/resourceGroups/$($g.RG)"
+          $action = ''; $left = ''
+          if ($g.State -ne 'Enabled') { $action = 'SKIPPED: subscription not Enabled (read-only)' }
+          else {
+            $exists = (az group exists --subscription $g.SubId --name $g.RG -o tsv 2>$null)
+            if ("$exists" -eq 'false') { $action = 'Group no longer exists' }
+            else {
+              $leftRaw = az resource list --subscription $g.SubId --resource-group $g.RG --query "length(@)" -o tsv 2>$null
+              if ($LASTEXITCODE -ne 0 -or "$leftRaw" -notmatch '^\d+$') { $action = 'REVIEW: could not list remaining resources, so the group was neither deleted nor tagged' }
+              else {
+                $left = [int]$leftRaw
+                $deletedHere = @($elig | Where-Object { $_.SubId -eq $g.SubId -and $_.RG -eq $g.RG -and $results[$_.Id] -eq 'Deleted' }).Count
+                if ($left -eq 0 -and -not $g.Protected -and -not $g.Managed -and -not $g.Locked) {
+                  $err = (az group delete --subscription $g.SubId --name $g.RG --yes 2>&1 | Out-String).Trim()
+                  if ($LASTEXITCODE -eq 0) { $action = 'DELETED (was empty)' } else { $action = "DELETE FAILED: $($err.Substring(0, [Math]::Min(150, $err.Length)))" }
+                } else {
+                  $why = if ($left -eq 0) { ' The group is empty but protected, locked or managed, so it was kept.' } else { '' }
+                  $note = "Suspect-created resources found by TenantIR on $when; $deletedHere deleted, $left remain.$why Review before use or deletion."
+                  $err = (az tag update --resource-id $rid --operation Merge --tags "TenantIR-Review=$note" 2>&1 | Out-String).Trim()
+                  if ($LASTEXITCODE -eq 0) { $action = 'TAGGED for review' } else { $action = "TAG FAILED (review manually): $($err.Substring(0, [Math]::Min(150, $err.Length)))" }
+                }
+              }
+            }
+          }
+          $outc += [pscustomobject]@{ Subscription = $g.Subscription; RG = $g.RG; SuspectResourcesHeld = $g.MaliciousResources; RemainingAfterDeletes = $left; Outcome = $action }
+          Write-Host "  $($g.Subscription) / $($g.RG): $action"
+        }
+        Save-Csv 'resource_group_outcomes' $outc
+        $review = @($outc | Where-Object { $_.Outcome -notlike 'DELETED*' -and $_.Outcome -ne 'Group no longer exists' })
+        Save-Csv 'groups_flagged_for_review' $review
+        Write-Host "`nResource group outcomes:" -ForegroundColor Yellow
+        $outc | Sort-Object Subscription, RG | Format-Table Subscription, RG, SuspectResourcesHeld, RemainingAfterDeletes, Outcome -AutoSize -Wrap
+        if ($review.Count -gt 0) { Write-Host "FLAGGED FOR REVIEW: $($review.Count) group(s). Tagged groups carry the tag 'TenantIR-Review'. List: groups_flagged_for_review.csv" -ForegroundColor Yellow }
+        $State.Find['Groups deleted (empty)']        = @($outc | Where-Object { $_.Outcome -like 'DELETED*' }).Count
+        $State.Find['Groups tagged for review']      = @($outc | Where-Object { $_.Outcome -like 'TAGGED*' }).Count
+        $State.Find['Groups needing manual review (skipped or failed)'] = @($outc | Where-Object { $_.Outcome -like 'SKIPPED*' -or $_.Outcome -like 'REVIEW*' -or $_.Outcome -like '*FAILED*' }).Count
       } else { Write-Host "Cancelled." }
     }
   }
