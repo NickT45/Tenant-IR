@@ -52,6 +52,7 @@ If a section lacks permission, it prints the error and the script continues with
 | `-ProtectedGroups` | Group names the script must never delete |
 | `-TreatNewPrincipalsAsSuspect` | Treats every app and service principal created in the window as a suspect creator. Off by default, because legitimate onboarding creates new principals too |
 | `-TimeZoneId` | Display time zone. Default `America/New_York` |
+| `-IocFile` | Text file of indicators, one per line (`#` starts a comment). IP addresses are also added to `-SuspectIps`. Everything else (object IDs, UPNs, domains, URLs, hashes, app names) is searched for and reported, but never drives remediation. See `iocs.example.txt` |
 | `-MaxAuditPages` | Audit log page cap (500 events per page). Default 40 |
 | `-ElevateAccess` | Gives your account User Access Administrator at `/` so root-scope assignments can be read. Asks you to type `ELEVATE` |
 | `-RemoveRootAssignments` | Removes root-scope assignments flagged REMOVE. Asks you to type `REMOVE` |
@@ -70,7 +71,41 @@ If a section lacks permission, it prints the error and the script continues with
 | 6 | Key Vaults | Access policies naming suspect or unresolvable principals, recent management operations |
 | 7 | Automation | Runbooks created or modified in the window (code saved), jobs, webhooks, schedules, shared resources, identity roles, activity log |
 | 8 | Tenant policies | Default app management policy (are password restrictions weakened), Conditional Access policies modified in the window or not enabled |
-| 9 | Remediation | Only if you passed a switch |
+| 9 | Indicators of compromise | Read-only detections, each with a severity and a MITRE ATT&CK technique (see "Indicator of compromise detection") |
+| 10 | Remediation | Only if you passed a switch |
+
+## Indicator of compromise detection
+
+Section 9 runs after the data-collection sections and only reads. It writes `ioc_findings.csv` (sorted High, Medium, Low) and prints a count per category. A finding is a lead to verify, not a verdict.
+
+| Detection | Severity logic | ATT&CK |
+|---|---|---|
+| Domain federation or trust changed in the audit log; federated domains that exist now | High for changes, Medium for existing federated domains | T1484.002 |
+| Federated identity credentials on new, suspect or highly privileged apps, and in the audit log | High on new or suspect apps, otherwise Medium | T1098.001 |
+| Admin registered, updated or deleted a user's MFA method | High | T1556.006 |
+| Credential added to an app or service principal | Medium; High if from a suspect IP or touching a suspect | T1098.001 |
+| Directory role membership change | Medium; High when the role is privileged (Global Administrator and similar) | T1098.003 |
+| Consent or application permission granted | Medium; High if suspect | T1528 |
+| Conditional Access, authorization or named-location change | Medium; High for deletes, disables and trusted locations | T1556.009 |
+| Admin password reset, new user or guest, owner added to an app | Medium | T1098, T1136.003 |
+| Successful sign-in from a suspect IP | High | T1078.004 |
+| Identity Protection risk detections and risky users | By Microsoft's risk level; confirmed compromised is High | T1078.004 |
+| Successful legacy-protocol sign-ins (IMAP, POP, SMTP, EWS, ActiveSync) | Medium | T1078.004 |
+| High-impact Graph or Exchange application permissions (for example `Mail.ReadWrite`, `Directory.ReadWrite.All`, `full_access_as_app`) | High when granted in the window or to a new or suspect principal, otherwise Low (inventory) | T1098.003 |
+| App secrets or certificates valid for more than two years | High if added in the window, otherwise Low | T1098.001 |
+| Users allowed to consent to any app | Medium | T1528 |
+| Azure activity log: diagnostic settings or alerts deleted, Defender settings changed, locks or policy assignments removed, VM run command or extensions, storage key requests, Key Vault policy writes, NSG rule writes | High for logging removal, Medium for most, Low for NSG writes; High if the caller or IP is suspect | T1562.008, T1651, T1552 |
+| GPU or very large VMs created in the window | Medium | T1496 |
+| Saved runbook code: miner strings, exfiltration or C2 services, identity or role creation, secret reads, downloads, obfuscation, raw-IP URLs | High or Medium by pattern | T1496, T1567, T1098, T1552, T1105, T1027 |
+| Anything in `-IocFile` found in audit events, apps, service principals or runbook code | High | n/a |
+
+Notes on how to read it:
+
+- Only successful audit events are scored. Failed attempts stay in `entra_audit.csv`.
+- Severity rises to High whenever an event comes from a `-SuspectIps` address or touches a `-SuspectIds` principal, so a second pass with those values gives a sharper list.
+- Risk detections and risky users need Entra ID P2 and a Graph token that can read them. If the call is refused, the section says so and carries on.
+- The runbook scan is a text search over code the script already saved. A hit means "read this runbook", and a clean result does not prove a runbook is safe.
+- Audit activity names are matched by pattern. Microsoft renames them occasionally, so a rule that never fires on a tenant where you expect it to should be compared against the names in `entra_audit.csv`.
 
 ## Recommended workflow
 
@@ -113,6 +148,8 @@ Everything lands in `$HOME/TenantIR_<tenantId>_<timestamp>/` and is zipped next 
 | `keyvault_access_policies.csv`, `keyvault_activity_in_window.csv` | Key Vault findings |
 | `automation_<account>_*.csv`, `runbook_<account>_<name>.txt` | Runbooks, jobs, activity log, saved code |
 | `default_app_management_policy.json`, `conditional_access_policies.csv/json` | Tenant policy snapshots |
+| `ioc_findings.csv` | Every indicator finding with severity, MITRE technique, time, actor and detail |
+| `risk_detections.csv`, `app_high_risk_permissions.csv` | Identity Protection detections, and apps holding high-impact application permissions |
 | `deleted_groups_inventory.csv` | Created only when groups are deleted: what was inside them |
 | `errors.txt` | Sections that failed |
 
@@ -160,7 +197,8 @@ Cloud Shell storage can be reached by anyone with access to that storage account
 
 - Version 1 has not been validated against a live tenant.
 - Change history is limited to about 14 days, and the activity log to 90.
-- It does not read per-user MFA state, mailbox rules or Exchange audit data, so check those separately for compromised users.
+- It does not read per-user MFA state, mailbox rules or Exchange audit data, so check those separately for compromised users. Inbox-rule forwarding, a common post-compromise indicator, is therefore not detected.
+- IOC rules are heuristics over data the script can reach. They find known techniques and your supplied indicators, and do not cover techniques with no audit trail.
 - A Conditional Access policy flagged as modified needs a manual diff. The script exports current settings, and the audit-log JSON holds the before and after.
 - Identity and API names reflect current Microsoft Graph and Azure CLI behavior and may need adjusting if those change.
 
