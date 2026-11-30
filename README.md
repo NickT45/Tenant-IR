@@ -1,6 +1,6 @@
 # Tenant-IR: Azure and Entra tenant compromise sweep
 
-`TenantIR_Script_v1.ps1` is a PowerShell script for Azure Cloud Shell. It sweeps one tenant for the footprints left behind when an attacker takes over an admin account and abuses Azure: rogue apps and service principals, credentials added to existing apps, consent grants, root-scope role assignments, attacker-created resources and resource groups, tampered Key Vault policies, malicious Automation runbooks, and weakened tenant policies.
+`TenantIR_Script.ps1` is a PowerShell script for Azure Cloud Shell. It sweeps one tenant for the footprints left behind when an attacker takes over an admin account and abuses Azure: rogue apps and service principals, credentials added to existing apps, consent grants, root-scope role assignments, attacker-created resources and resource groups, tampered Key Vault policies, malicious Automation runbooks, and weakened tenant policies.
 
 Run it once per tenant. It collects evidence into a zip and prints what looks wrong.
 
@@ -31,11 +31,11 @@ If a section lacks permission, it prints the error and the script continues with
 ## Quick start
 
 1. Open Azure Cloud Shell, choose PowerShell, and confirm you are signed in to the **right tenant**.
-2. Upload `TenantIR_Script_v1.ps1` with Manage files > Upload.
+2. Upload `TenantIR_Script.ps1` with Manage files > Upload.
 3. Run an assessment. `-Since` is the start of the incident window, read as UTC. For midnight Eastern on 2026-11-27, use `2026-11-27T05:00:00Z`.
 
 ```powershell
-./TenantIR_Script_v1.ps1 -Since 2026-11-26
+./TenantIR_Script.ps1 -Since 2026-11-26
 ```
 
 4. Download the zip (Manage files > Download) and review the findings.
@@ -116,13 +116,13 @@ Notes on how to read it:
 **Pass 3: cut the root access.** A Global Admin runs this. If root scope still cannot be read afterward, restart Cloud Shell and run it again without `-ElevateAccess`:
 
 ```powershell
-./TenantIR_Script_v1.ps1 -Since 2026-11-26 -SuspectIds <ids> -ElevateAccess -RemoveRootAssignments -RemoveElevationWhenDone
+./TenantIR_Script.ps1 -Since 2026-11-26 -SuspectIds <ids> -ElevateAccess -RemoveRootAssignments -RemoveElevationWhenDone
 ```
 
 **Pass 4: delete attacker resource groups.**
 
 ```powershell
-./TenantIR_Script_v1.ps1 -Since 2026-11-26 -SuspectIds <ids> -GroupPatterns 'rg-k*' -DeleteResourceGroups
+./TenantIR_Script.ps1 -Since 2026-11-26 -SuspectIds <ids> -GroupPatterns 'rg-k*' -DeleteResourceGroups
 ```
 
 **Then handle the manual items** from `suggested_remediation.ps1` and the checklist below, one at a time.

@@ -1,4 +1,4 @@
-# Example indicator list for: ./TenantIR_Script_v1.ps1 -Since 2026-11-26 -IocFile ./iocs.txt
+# Example indicator list for: ./TenantIR_Script.ps1 -Since 2026-11-26 -IocFile ./iocs.txt
 # One indicator per line. Lines starting with # are ignored.
 # IP addresses are also treated as -SuspectIps (sign-in lookups and audit matching).
 # Everything else is searched for in audit events, apps, service principals and saved runbook code.
