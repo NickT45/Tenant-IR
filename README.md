@@ -1,4 +1,4 @@
-# TenantIR: Azure and Entra tenant compromise sweep
+# Tenant-IR: Azure and Entra tenant compromise sweep
 
 `TenantIR_Script_v1.ps1` is a PowerShell script for Azure Cloud Shell. It sweeps one tenant for the footprints left behind when an attacker takes over an admin account and abuses Azure: rogue apps and service principals, credentials added to existing apps, consent grants, root-scope role assignments, attacker-created resources and resource groups, tampered Key Vault policies, malicious Automation runbooks, and weakened tenant policies.
 
