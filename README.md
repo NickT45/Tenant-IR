@@ -6,6 +6,10 @@ Run it once per tenant. It collects evidence into a zip and prints what looks wr
 
 **Status: version 1. It passes a syntax check but has not yet been validated against a live tenant.** Treat the first run as a test and send back any errors.
 
+## Disclaimer
+
+This tool is not meant to replace a qualified cybersecurity professional. It is an aid for incident response, not a substitute for expert judgment, and its output may be incomplete or wrong. The author is not responsible for any damages relating to the use of this tool, including damages caused by actions taken (or not taken) based on its findings.
+
 ## Safety model
 
 - **Read-only by default.** With no switches it changes nothing.
