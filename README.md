@@ -30,16 +30,59 @@ If a section lacks permission, it prints the error and the script continues with
 
 ## Quick start
 
-1. Open Azure Cloud Shell, choose PowerShell, and confirm you are signed in to the **right tenant**.
-2. Upload `TenantIR_Script.ps1` with Manage files > Upload.
-3. Run an assessment. `-Since` is the start of the incident window, read as UTC. For midnight Eastern on 2026-11-27, use `2026-11-27T05:00:00Z`.
+You run the script inside Azure Cloud Shell (PowerShell mode). There is nothing to install. You can open Cloud Shell from a browser or from a terminal on your own computer. Once it is open, the steps are the same.
+
+### 1. Open Cloud Shell
+
+**From the web**
+
+1. Go to <https://shell.azure.com>, or sign in to the [Azure portal](https://portal.azure.com) and select the Cloud Shell icon in the top bar.
+2. Sign in with the **Global Administrator you trust**, in the **tenant you are investigating**. If you have access to several tenants, switch directory first.
+3. When asked, choose **PowerShell**. If it opens in Bash, select **Switch to PowerShell** in the toolbar.
+4. If prompted for storage, **No storage account required** (an ephemeral session) is fine. Files are removed shortly after the session closes, so download the zip before you close it.
+
+**From your own computer**
+
+- **Windows Terminal:** open the dropdown next to the new-tab button and choose **Azure Cloud Shell**, then sign in and choose PowerShell.
+- **Visual Studio Code or the Azure mobile app:** Microsoft lists both as Cloud Shell entry points, but a terminal or browser is easier for reading the output.
+
+These all connect to the same hosted Cloud Shell, so the script still runs in Microsoft's Linux PowerShell and not on your machine. Running it in a plain local PowerShell is not supported.
+
+Before you continue, confirm the tenant:
+
+```powershell
+az account show --query "{tenant:tenantId, user:user.name}" -o table
+```
+
+### 2. Download the script
+
+Paste this into Cloud Shell. It saves the script to your home directory:
+
+```powershell
+Invoke-WebRequest https://raw.githubusercontent.com/NickT45/Tenant-IR/main/TenantIR_Script.ps1 -OutFile TenantIR_Script.ps1
+```
+
+Optional but recommended: read what you are about to run. The script can delete resources when you pass the remediation switches, so inspect it before the first run.
+
+```powershell
+Get-Content ./TenantIR_Script.ps1 -TotalCount 60
+```
+
+Running the same command later overwrites your copy with the latest version.
+
+If your network blocks `raw.githubusercontent.com`, download `TenantIR_Script.ps1` on your own computer and upload it with **Manage files > Upload**, or drag it into the Cloud Shell window.
+
+### 3. Run an assessment
+
+`-Since` is the start of the incident window, read as UTC. For midnight Eastern on 2026-11-27, use `2026-11-27T05:00:00Z`.
 
 ```powershell
 ./TenantIR_Script.ps1 -Since 2026-11-26
 ```
 
-4. Download the zip (Manage files > Download) and review the findings.
-5. Re-run with what you confirmed (see "Recommended workflow").
+### 4. Download the results
+
+Select **Manage files > Download**, enter the path of the zip printed at the end of the run (under `/home/<you>/`), and review the findings. Then follow "Recommended workflow" below.
 
 ## Parameters
 
