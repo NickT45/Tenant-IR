@@ -21,6 +21,8 @@ Run it once per tenant. It collects evidence into a zip and prints what looks wr
 | Azure Cloud Shell, PowerShell mode | The script is written for it (Linux PowerShell, Azure CLI signed in) |
 | A Global Administrator you trust | Do **not** use a suspected or compromised account |
 | Global Reader, or Security Reader plus Reports Reader | Entra audit log, sign-ins, policies |
+| Entra ID P1 and `AuditLog.Read.All` (Reports Reader, Security Reader or Global Reader) | Interactive, non-interactive and service principal sign-ins (Section 3b). Without them the sign-in checks are skipped and `coverage.csv` says so |
+| Global Reader (or `RoleManagement.Read.Directory`) | PIM-eligible and active directory role assignments. Eligibility needs Entra ID P2 or Governance; if the query fails the script records it in `errors.txt` |
 | Reader on every subscription | Inventory, change history, role assignments |
 | Owner or User Access Administrator | Only for `-RemoveRootAssignments` |
 | Contributor or Owner | Only for `-DeleteMaliciousResources` (deleting resources and groups, writing the review tag) |
@@ -96,6 +98,12 @@ Select **Manage files > Download**, enter the path of the zip printed at the end
 | `-TreatNewPrincipalsAsSuspect` | Treats every app and service principal created in the window as a suspect creator. Off by default, because legitimate onboarding creates new principals too |
 | `-TimeZoneId` | Display time zone. Default `America/New_York` |
 | `-IocFile` | Text file of indicators, one per line (`#` starts a comment). IP addresses are also added to `-SuspectIps`. Everything else (object IDs, UPNs, domains, URLs, hashes, app names) is searched for and reported, but never drives remediation. See `iocs.example.txt` |
+| `-ResponderAccounts`, `-ResponderIps` | People and IPs working the incident. You (the signed-in account) and the IPs you signed in from in the last 24 hours are added automatically. Their resets, revocations and removals are reported as `Info` (`Responder action`), not as attacker activity |
+| `-HomeCountries` | Two-letter country codes to treat as normal. Default: learned from the tenant's successful interactive sign-ins (countries with 5% or more of them, up to 5) |
+| `-SignInDaysBack` | How far back to pull sign-ins, 1 to 30. Default 30. Sign-ins before `-Since` form each user's baseline |
+| `-MaxSignIns` | Cap per sign-in type. Default 50000. If hit, up to 50 privileged users are still pulled in full and the gap is recorded in `coverage.csv` |
+| `-FailedSignInThreshold` | Failures per user before a brute-force finding. Default 25 |
+| `-SkipSignIns` | Skip sign-in collection and sign-in detections |
 | `-MaxAuditPages` | Audit log page cap (500 events per page). Default 40 |
 | `-ElevateAccess` | Gives your account User Access Administrator at `/` so root-scope assignments can be read. Asks you to type `ELEVATE` |
 | `-RemoveRootAssignments` | Removes root-scope assignments flagged REMOVE. Asks you to type `REMOVE` |
@@ -141,6 +149,34 @@ Section 9 runs after the data-collection sections and only reads. It writes `ioc
 | GPU or very large VMs created in the window | Medium | T1496 |
 | Saved runbook code: miner strings, exfiltration or C2 services, identity or role creation, secret reads, downloads, obfuscation, raw-IP URLs | High or Medium by pattern | T1496, T1567, T1098, T1552, T1105, T1027 |
 | Anything in `-IocFile` found in audit events, apps, service principals or runbook code | High | n/a |
+
+### Sign-in behaviour detections
+
+Section 3b collects interactive, non-interactive and service principal sign-ins. Home countries are learned from the data, and each user's baseline is what they did before `-Since`. A user with fewer than 10 baseline sign-ins is not judged against a personal baseline, and missing data never creates a finding by itself. Detections cover sign-ins inside the window only.
+
+| Detection | Severity logic | ATT&CK |
+|---|---|---|
+| Device code sign-in | High | T1528 |
+| One session ID used from several countries (token replay) | High | T1539 |
+| Successful sign-in Microsoft scored high or medium risk | High or Medium | T1078.004 |
+| Successful sign-in from outside home countries, or a country new for the user | High for an admin outside home countries, otherwise Medium | T1078.004 |
+| Impossible travel (over 1000 km/h, 500 km or more, different countries) | High for admins, otherwise Medium | T1078.004 |
+| Correct password, MFA not completed, from an unfamiliar IP and location | High if MFA was denied or 3 or more attempts, otherwise Medium | T1110 |
+| MFA fatigue: 5 or more MFA denials in an hour, and a success within 2 hours | High | T1621 |
+| Password spray: 10 or more accounts failing from one IP | High | T1110.003 |
+| Success within 2 hours of 10 or more failures from an unfamiliar place | High | T1110 |
+| Repeated failed sign-ins for one user (`-FailedSignInThreshold`) | Medium | T1110 |
+| Admin interactive sign-in without MFA | Medium | T1078.004 |
+| Scripting or tool user agent (python, axios, curl and similar) | High for admins, otherwise Medium | T1078.004 |
+| Blocked by Conditional Access from outside home countries | Low | T1078.004 |
+| App with a credential added in the window is signing in | High | T1078.004 |
+| Tenant-owned app signing in from outside home countries | Medium | T1078.004 |
+
+"Admin" means a user holding a privileged Entra role directly, including PIM-eligible and active assignments (see `privileged_accounts.csv`). Members of role-holding groups are not yet expanded.
+
+**Leads, not seeds.** IPs and accounts behind the strongest sign-in findings are written to `suggested_seeds.txt`. They are never added to `-SuspectIps` or `-SuspectIds` automatically and never drive remediation. Review them, then re-run with the ones you confirm. IPs in the normal history of 3 or more users (office or VPN egress) are listed separately and never become leads.
+
+**Responders.** Findings caused by you, `-ResponderAccounts` or `-ResponderIps` are reported as `Info` with the category prefix `Responder action` or `Responder activity`, so your own containment does not look like attacker activity.
 
 Notes on how to read it:
 
@@ -192,6 +228,12 @@ Everything lands in `$HOME/TenantIR_<tenantId>_<timestamp>/` and is zipped next 
 | `apps_created_in_window.csv`, `serviceprincipals_created_in_window.csv`, `app_credentials_added_in_window.csv` | New apps, new service principals, new credentials |
 | `oauth_consent_grants_all.csv`, `app_role_assignments_new_or_suspect.csv` | Delegated consent and application permissions |
 | `recycle_bin_deleted_in_window.csv`, `directory_role_members.csv` | Deleted objects and privileged role members |
+| `directory_role_assignments_pim.csv` | Entra role assignments from the role management API: active and PIM-eligible, with start/end times and flags (`NON-USER`, `SUSPECT`, `NEW-IN-WINDOW`, `ELIGIBLE-ONLY`) |
+| `privileged_accounts.csv` | One row per principal holding a privileged Entra role, with active and eligible roles side by side |
+| `entra_signins.csv`, `entra_serviceprincipal_signins.csv` | Collected sign-ins (interactive and non-interactive; service principal) |
+| `suggested_seeds.txt` | Leads from sign-in analysis for the next pass. Never applied automatically |
+| `coverage.csv` | What each source covered: records, earliest record, status (`OK`, `Partial`, `Missing`, `Skipped`) and why. **Read this first**: an empty result for a `Partial` or `Missing` source does not mean clean |
+| `run_manifest.json`, `hashes.sha256` | Operator, tenant, parameters, window, script SHA-256 and the SHA-256 of every evidence file, for chain of custody |
 | `signins_from_suspect_ips.csv` | Sign-ins from `-SuspectIps` (ErrorCode 0 is success) |
 | `rbac_root_scope.csv`, `rbac_all_subscriptions.csv` | Role assignments with flags |
 | `resources_created_in_window.csv`, `resource_creators.csv` | Creates and who made them |
@@ -255,10 +297,16 @@ Cloud Shell storage can be reached by anyone with access to that storage account
 - Only resources created within about 14 days (the change-history limit) can be identified as suspect-created. Older attacker resources are not detected and their groups are not touched.
 - Child resources that Resource Graph does not list (for example a subnet or an extension on a legitimate parent) are skipped and reported, not deleted. Deleting a parent removes its children.
 - Group emptiness is checked live with `az resource list` after the deletes. Resource Graph can lag by minutes, so the plan shown before deletion is a prediction only.
+- The sign-in detections are adapted from another project's design and have only been tested against synthetic data, not a live tenant. Impossible travel and unusual-country checks can false-positive on VPNs and non-interactive sign-ins.
+- Sign-in logs need Entra ID P1 and are kept 30 days (7 on the free tier), so the baseline can be thin or empty in small or new tenants. `coverage.csv` reports this.
 - It does not read per-user MFA state, mailbox rules or Exchange audit data, so check those separately for compromised users. Inbox-rule forwarding, a common post-compromise indicator, is therefore not detected.
 - IOC rules are heuristics over data the script can reach. They find known techniques and your supplied indicators, and do not cover techniques with no audit trail.
 - A Conditional Access policy flagged as modified needs a manual diff. The script exports current settings, and the audit-log JSON holds the before and after.
 - Identity and API names reflect current Microsoft Graph and Azure CLI behavior and may need adjusting if those change.
+
+## License and credits
+
+Tenant-IR is released under the [MIT License](LICENSE). The sign-in collection, baseline learning, sign-in detections and responder labelling are adapted from [probablybot/365-toolkit](https://github.com/probablybot/365-toolkit) (`scripts/tenant-breach-hunt`, MIT License, Copyright (c) 2026 probablybot). The copyright and permission notice is reproduced in the header of `TenantIR_Script.ps1`, and adapted code carries a comment naming its source.
 
 ## Reference
 
