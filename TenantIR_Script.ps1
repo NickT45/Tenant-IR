@@ -23,6 +23,10 @@
        federated domains, trusted named locations, Azure defence-evasion operations, GPU/large VMs, suspicious runbook
        code, and matches against your own indicator list (-IocFile). Results: ioc_findings.csv, each tagged with a
        severity and a MITRE ATT&CK technique.
+    3b Sign-ins: interactive, non-interactive and service principal sign-ins (up to -SignInDaysBack days). Learns home
+       countries and a per-user baseline from the data before -Since. Section 9 then scores device-code sign-ins, token
+       replay, MFA fatigue, password spray, impossible travel, unusual countries and more. Leads found this way are
+       listed in suggested_seeds.txt and are never used for remediation.
     10 Optional remediation (each needs a typed confirmation): remove root-scope assignments; delete resources created
        by principals you named in -SuspectIds, then delete any resource group left empty and tag every group that still
        holds other resources (TenantIR-Review) for review; purge the soft-deleted Foundry accounts it deleted; remove
@@ -72,6 +76,32 @@
   Owner or User Access Administrator for role removal; Contributor/Owner for -DeleteMaliciousResources (deleting resources and groups, writing tags).
   Sections that lack permission report the error and the script continues.
 #>
+# Portions of the sign-in collection, baseline learning, sign-in detections and responder labelling in this file are
+# adapted from probablybot/365-toolkit (scripts/tenant-breach-hunt/Invoke-TenantBreachHunt.ps1), used under the MIT License:
+#
+#   MIT License
+#   Copyright (c) 2026 probablybot
+#
+#   Permission is hereby granted, free of charge, to any person obtaining a copy
+#   of this software and associated documentation files (the "Software"), to deal
+#   in the Software without restriction, including without limitation the rights
+#   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+#   copies of the Software, and to permit persons to whom the Software is
+#   furnished to do so, subject to the following conditions:
+#
+#   The above copyright notice and this permission notice shall be included in all
+#   copies or substantial portions of the Software.
+#
+#   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+#   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+#   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+#   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+#   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+#   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+#   SOFTWARE.
+#
+# Code that carries an "Adapted from probablybot/365-toolkit" comment below comes from that project.
+
 [CmdletBinding()]
 param(
   [string]$Since = (Get-Date).ToUniversalTime().AddDays(-14).ToString('yyyy-MM-ddTHH:mm:ssZ'),
@@ -82,6 +112,13 @@ param(
   [string]$IocFile = '',
   [string]$TimeZoneId = 'America/New_York',
   [int]$MaxAuditPages = 40,
+  [string[]]$ResponderAccounts = @(),
+  [string[]]$ResponderIps = @(),
+  [string[]]$HomeCountries = @(),
+  [ValidateRange(1, 30)][int]$SignInDaysBack = 30,
+  [int]$MaxSignIns = 50000,
+  [int]$FailedSignInThreshold = 25,
+  [switch]$SkipSignIns,
   [switch]$TreatNewPrincipalsAsSuspect,
   [switch]$ElevateAccess,
   [switch]$RemoveRootAssignments,
@@ -109,7 +146,24 @@ $State = @{
   Sps       = @()
   Mal       = @()
   MalGroups = @()
+  Coverage  = [System.Collections.Generic.List[object]]::new()
+  Priv      = @{}
+  PrivUserIds = @{}
+  NewCredAppIds = @{}
+  Responders  = @{}
+  ResponderIps = @{}
+  SignIns   = @()
+  SpSignIns = @()
+  HomeSet   = @()
+  Baseline  = @{}
+  CommonIps = @{}
+  LeadIps   = @{}
+  LeadAccounts = @{}
+  LastTruncated = $false
 }
+$RunStartUtc = (Get-Date).ToUniversalTime()
+$BoundParams = [ordered]@{}
+foreach ($k in $PSBoundParameters.Keys) { $BoundParams[$k] = $PSBoundParameters[$k] }
 
 # ---------------- setup ----------------
 az config set extension.use_dynamic_install=yes_without_prompt extension.dynamic_install_allow_preview=true 2>$null | Out-Null
@@ -173,6 +227,7 @@ function Get-GraphPaged {
     foreach ($v in @($resp.value)) { $items.Add($v) }
     $next = $resp.'@odata.nextLink'; $page++
   } while ($next -and $page -lt $MaxPages)
+  $State.LastTruncated = [bool]$next   # true when the page cap stopped the read before the end
   return $items
 }
 function Invoke-ArgQuery {
@@ -221,6 +276,90 @@ function Add-Ioc {
   if ($Detail.Length -gt 400) { $Detail = $Detail.Substring(0, 400) + '...' }
   $State.Ioc.Add([pscustomobject]@{ Severity = $Severity; Category = $Category; Mitre = $Mitre; Time = $Time; Who = $Who; Indicator = $Indicator; Detail = $Detail; Source = $Source })
 }
+function ConvertTo-UtcDt {
+  param($Value)
+  if ($Value) { try { return ([datetimeoffset]$Value).UtcDateTime } catch { } }
+  return $null
+}
+function Format-Utc {
+  param($Value)
+  $d = ConvertTo-UtcDt $Value
+  if ($d) { return $d.ToString('yyyy-MM-dd HH:mm:ss') + 'Z' }
+  return ''
+}
+# Records what a source covered, so an empty result can be told apart from "could not be checked".
+function Add-Coverage {
+  param([string]$Source, [string]$Status, [int]$Records = 0, [string]$Note = '', $Earliest = $null, [string]$From = '')
+  $State.Coverage.Add([pscustomobject]@{ Source = $Source; RequestedFromUTC = $(if ($From) { $From } else { 'current state' }); EarliestRecordUTC = (Format-Utc $Earliest); Records = $Records; Status = $Status; Note = $Note })
+}
+# Adapted from probablybot/365-toolkit (MIT, see header): responder actions are labelled, not reported as attacker activity.
+function Test-Responder {
+  param([string]$Actor, [string]$Ip)
+  if ($Actor -and $State.Responders.ContainsKey($Actor.ToLower())) { return $true }
+  if ($Ip -and $State.ResponderIps.ContainsKey($Ip)) { return $true }
+  return $false
+}
+function Test-Privileged {
+  param([string]$IdOrUpn)
+  if (-not $IdOrUpn) { return $false }
+  return $State.Priv.ContainsKey($IdOrUpn.ToLower())
+}
+# A lead is a suggestion for the next pass. It is never added to -SuspectIps/-SuspectIds and never drives remediation.
+function Add-Lead {
+  param([ValidateSet('Ip', 'Account')][string]$Kind, [string]$Value, [string]$Reason, [string]$Actor = '')
+  if (-not $Value) { return }
+  if ($Actor -and (Test-Responder $Actor '')) { return }
+  if ($Kind -eq 'Ip') {
+    if ($State.CommonIps.ContainsKey($Value) -or $State.ResponderIps.ContainsKey($Value)) { return }
+    $t = $State.LeadIps
+  } else {
+    if ($State.Responders.ContainsKey($Value.ToLower())) { return }
+    $t = $State.LeadAccounts
+  }
+  $k = $Value.ToLower()
+  if (-not $t.ContainsKey($k)) { $t[$k] = [System.Collections.Generic.List[string]]::new() }
+  if ($t[$k].Count -lt 4 -and -not $t[$k].Contains($Reason)) { $t[$k].Add($Reason) }
+}
+# Adapted from probablybot/365-toolkit (MIT, see header).
+function Get-DistanceKm {
+  param([double]$Lat1, [double]$Lon1, [double]$Lat2, [double]$Lon2)
+  $rad = [math]::PI / 180
+  $dLat = ($Lat2 - $Lat1) * $rad; $dLon = ($Lon2 - $Lon1) * $rad
+  $h = [math]::Sin($dLat / 2) * [math]::Sin($dLat / 2) + [math]::Cos($Lat1 * $rad) * [math]::Cos($Lat2 * $rad) * [math]::Sin($dLon / 2) * [math]::Sin($dLon / 2)
+  return 2 * 6371 * [math]::Asin([math]::Min(1, [math]::Sqrt($h)))
+}
+# Unknown is treated as normal, so missing data never creates a finding on its own.
+function Test-Home {
+  param([string]$Country)
+  return (-not $State.HomeSet.Count) -or (-not $Country) -or ($State.HomeSet -contains $Country)
+}
+function Test-InBaseline {
+  param([string]$Upn, [string]$Country)
+  $b = $State.Baseline[$Upn]
+  if (-not $b -or $b['N'] -lt 10 -or -not $Country) { return $true }
+  return $b.Countries.ContainsKey($Country)
+}
+function Format-Ips { param($Rows) return (@($Rows | ForEach-Object { $_.IP } | Where-Object { $_ } | Select-Object -Unique | Select-Object -First 8) -join ',') }
+function Format-Apps { param($Rows) return (@($Rows | ForEach-Object { $_.App } | Where-Object { $_ } | Select-Object -Unique | Select-Object -First 5) -join ',') }
+function ConvertTo-SignInRow {
+  param($s, [string]$Type)
+  [pscustomobject]@{
+    Id = $s.id; Time = (ConvertTo-UtcDt $s.createdDateTime); Type = $Type; UPN = "$($s.userPrincipalName)".ToLower(); UserId = $s.userId
+    App = $s.appDisplayName; Resource = $s.resourceDisplayName; IP = $s.ipAddress
+    Country = $s.location.countryOrRegion; City = $s.location.city
+    Lat = $s.location.geoCoordinates.latitude; Lon = $s.location.geoCoordinates.longitude
+    ErrorCode = [int]$s.status.errorCode; ClientApp = $s.clientAppUsed; Protocol = $s.authenticationProtocol
+    AuthReq = $s.authenticationRequirement; SessionId = $s.sessionId; DeviceId = $s.deviceDetail.deviceId
+    Os = $s.deviceDetail.operatingSystem; UserAgent = $s.userAgent; Risk = $s.riskLevelDuringSignIn; CA = $s.conditionalAccessStatus
+  }
+}
+function Get-SignInBatch {
+  param([string]$EventType, [string]$Extra = '', [int]$Cap = 50000)
+  $f = "createdDateTime ge $SignInIso and signInEventTypes/any(t: t eq '$EventType')"
+  if ($Extra) { $f += " and $Extra" }
+  $rows = @(Get-GraphPaged -Url 'https://graph.microsoft.com/beta/auditLogs/signIns' -Params @("`$filter=$f", '$top=999') -MaxPages ([int][math]::Ceiling($Cap / 999)))
+  return @{ Rows = $rows; Capped = [bool]$State.LastTruncated }
+}
 function Invoke-Section {
   param([string]$Title, [scriptblock]$Body)
   Write-Host "`n=== $Title ===" -ForegroundColor Cyan
@@ -231,11 +370,21 @@ function Invoke-Section {
   }
 }
 
+$SignInSinceUtc = (Get-Date).ToUniversalTime().AddDays(-$SignInDaysBack)
+if ($SinceUtc -lt $SignInSinceUtc) { $SignInSinceUtc = $SinceUtc }
+$SignInIso = $SignInSinceUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')
+# Responders: you, plus anyone listed. Their resets, revocations and removals are labelled "Responder action" (Info), not attacker activity.
+foreach ($r in (@($ResponderAccounts) + @($me.userPrincipalName))) { if ($r) { $State.Responders["$r".ToLower()] = 1 } }
+foreach ($ip in $ResponderIps) { if ($ip) { $State.ResponderIps["$ip"] = 1 } }
+# Evidence can hold user names, IPs and runbook code. Keep the folder private to this account.
+try { if ($IsLinux -or $IsMacOS) { chmod 700 $Out } } catch { }
+
 # =====================================================================
 Invoke-Section '1. Context' {
   Write-Host "Tenant:          $tenantId"
   Write-Host "Signed in as:    $($me.userPrincipalName)  (object id $($me.id))"
   Write-Host "Window start:    $SinceIso UTC   (times shown in $TimeZoneId)"
+  Write-Host "Responders:      $(@($State.Responders.Keys) -join ', ')   (their actions are labelled Info, not attacker activity)"
   if ($SinceUtc -lt (Get-Date).ToUniversalTime().AddDays(-14)) {
     Write-Host "NOTE: Resource Graph change history only covers about 14 days. Older creates will not appear in section 5." -ForegroundColor Yellow
   }
@@ -288,6 +437,7 @@ Invoke-Section '2. Entra applications, service principals, consent, recycle bin'
       }
     }
   }
+  foreach ($c in @($credRows)) { if ($c.AppId) { $State.NewCredAppIds["$($c.AppId)".ToLower()] = 1 } }
   Write-Host "Credentials (secrets/certificates) ADDED in window: $(@($credRows).Count)" -ForegroundColor Yellow
   $credRows | Sort-Object StartLocal | Format-Table -AutoSize -Wrap
   Save-Csv 'app_credentials_added_in_window' $credRows
@@ -344,7 +494,7 @@ Invoke-Section '2. Entra applications, service principals, consent, recycle bin'
   $drRows = foreach ($role in $dr) {
     try {
       foreach ($m in @(Get-GraphPaged -Url "$Graph/directoryRoles/$($role.id)/members" -MaxPages 50)) {
-        [pscustomobject]@{ Role = $role.displayName; Member = "$($m.displayName) $($m.userPrincipalName)".Trim(); Type = $m.'@odata.type'.Split('.')[-1]; ObjectId = $m.id; Flag = $(if ($m.'@odata.type' -notmatch 'user') { 'NON-USER MEMBER' } elseif ((Test-Flagged $m.id) -or (Test-Flagged $m.userPrincipalName)) { 'SUSPECT' } else { '' }) }
+        [pscustomobject]@{ Role = $role.displayName; Member = "$($m.displayName) $($m.userPrincipalName)".Trim(); Upn = $m.userPrincipalName; Type = $m.'@odata.type'.Split('.')[-1]; ObjectId = $m.id; Flag = $(if ($m.'@odata.type' -notmatch 'user') { 'NON-USER MEMBER' } elseif ((Test-Flagged $m.id) -or (Test-Flagged $m.userPrincipalName)) { 'SUSPECT' } else { '' }) }
       }
     } catch {
       $msg = "Directory role member lookup failed for '$($role.displayName)': $($_.Exception.Message)"
@@ -365,6 +515,7 @@ Invoke-Section '2. Entra applications, service principals, consent, recycle bin'
     try {
       $items = @(Get-GraphPaged -Url "$Graph/roleManagement/directory/$path" -Params @('$expand=principal,roleDefinition', '$top=500') -MaxPages 50)
       $pimOk[$kind] = $true
+      Add-Coverage "Directory role assignments ($kind)" 'OK' -Records $items.Count
       foreach ($i in $items) {
         $pr = $i.principal
         $ptype = if ($pr.'@odata.type') { $pr.'@odata.type'.Split('.')[-1] } else { 'unknown' }
@@ -377,7 +528,7 @@ Invoke-Section '2. Entra applications, service principals, consent, recycle bin'
         if ($kind -eq 'Eligible' -and $flags.Count -gt 0) { $flags += 'ELIGIBLE-ONLY' }
         if (($i.scheduleInfo.expiration.type -eq 'noExpiration') -or ($kind -eq 'Eligible' -and $null -eq $i.endDateTime -and -not $i.scheduleInfo)) { $flags += 'NO-EXPIRY' }
         $pimRows += [pscustomobject]@{
-          Kind = $kind; Role = $i.roleDefinition.displayName; Member = $who; Type = $ptype; ObjectId = $i.principalId
+          Kind = $kind; Role = $i.roleDefinition.displayName; Member = $who; Upn = $pr.userPrincipalName; Type = $ptype; ObjectId = $i.principalId
           AssignmentType = $i.assignmentType; MemberType = $i.memberType; StartLocal = (ConvertTo-Local $start); EndLocal = (ConvertTo-Local $i.endDateTime)
           DirectoryScope = $i.directoryScopeId; Flags = ($flags | Select-Object -Unique) -join ','
         }
@@ -386,10 +537,18 @@ Invoke-Section '2. Entra applications, service principals, consent, recycle bin'
       $msg = "Role management query ($path) failed: $($_.Exception.Message). PIM-eligible admins may be missing. Needs RoleManagement.Read.Directory (or Global Reader / Security Reader) and, for eligibility, Entra ID P2 or Governance."
       Write-Host "  $msg" -ForegroundColor Red
       $State.Errors.Add("2. PIM :: $msg")
+      Add-Coverage "Directory role assignments ($kind)" 'Missing' -Note 'Query failed. Needs RoleManagement.Read.Directory or Global/Security Reader; eligibility also needs Entra ID P2 or Governance.'
     }
   }
   Save-Csv 'directory_role_assignments_pim' $pimRows
   $privPat = 'Global Administrator|Privileged Role Administrator|Privileged Authentication Administrator|Application Administrator|Cloud Application Administrator|Exchange Administrator|User Administrator|Authentication Administrator|Security Administrator|Conditional Access Administrator|Hybrid Identity Administrator|Partner Tier\d Support|Helpdesk Administrator|Password Administrator'
+
+  # Remember who is privileged so later sections (sign-in analysis) can rank findings for admins.
+  foreach ($x in (@($pimRows) + @($drRows))) {
+    if (-not $x -or $x.Role -notmatch $privPat -or $x.Type -ne 'user') { continue }
+    if ($x.ObjectId) { $State.Priv["$($x.ObjectId)".ToLower()] = $x.Role; $State.PrivUserIds["$($x.ObjectId)".ToLower()] = 1 }
+    if ($x.Upn) { $State.Priv["$($x.Upn)".ToLower()] = $x.Role }
+  }
 
   # Unified, de-duplicated privileged account list: one row per principal with every role and how it is held.
   $privAcct = $pimRows | Where-Object { $_.Role -match $privPat } | Group-Object ObjectId | ForEach-Object {
@@ -425,7 +584,10 @@ Invoke-Section '3. Entra audit log and sign-ins' {
   $flt = "activityDateTime ge $SinceIso and (category eq 'ApplicationManagement' or category eq 'RoleManagement' or category eq 'UserManagement' or category eq 'Policy')"
   $events = @(Get-GraphPaged -Url "$Graph/auditLogs/directoryAudits" -Params @("`$filter=$flt", '$top=500') -MaxPages $MaxAuditPages)
   Write-Host "Audit events retrieved: $($events.Count)"
-  if ($events.Count -ge ($MaxAuditPages * 500)) { Write-Host "WARNING: hit the page cap. Raise -MaxAuditPages or narrow -Since." -ForegroundColor Yellow }
+  $auditCapped = ($events.Count -ge ($MaxAuditPages * 500))
+  if ($auditCapped) { Write-Host "WARNING: hit the page cap. Raise -MaxAuditPages or narrow -Since." -ForegroundColor Yellow }
+  $firstEv = @($events | Sort-Object activityDateTime | Select-Object -First 1)
+  Add-Coverage 'Entra directory audit log' $(if ($auditCapped) { 'Partial' } else { 'OK' }) -Records $events.Count -Note $(if ($auditCapped) { "Page cap reached ($MaxAuditPages pages). Raise -MaxAuditPages or narrow -Since." } else { '' }) -Earliest $firstEv[0].activityDateTime -From $SinceIso
   $events | ConvertTo-Json -Depth 10 | Set-Content (Join-Path $Out 'entra_audit_raw.json')
   $rows = foreach ($e in $events) {
     $u = $e.initiatedBy.user; $a = $e.initiatedBy.app
@@ -483,6 +645,91 @@ Invoke-Section '3. Entra audit log and sign-ins' {
   $State.Find['Persistence-type audit events']       = $pers.Count
   $State.Find['Audit events from suspect IPs']       = @($rows | Where-Object { $_.SuspectIp }).Count
   $State.Find['Successful sign-ins from suspect IPs'] = @($siRows | Where-Object { $_.ErrorCode -eq 0 }).Count
+}
+
+# =====================================================================
+Invoke-Section '3b. Sign-ins: collection, home countries and per-user baseline' {
+  if ($SkipSignIns) { Add-Coverage 'Sign-ins' 'Skipped' -Note 'Skipped with -SkipSignIns.' -From $SignInIso; return }
+  $byId = @{}
+  foreach ($type in 'interactiveUser', 'nonInteractiveUser') {
+    try {
+      Write-Host "Pulling $type sign-ins (cap $MaxSignIns)..."
+      $b = Get-SignInBatch $type '' $MaxSignIns
+    } catch {
+      $msg = "$($_.Exception.Message)"
+      Write-Host "  $type sign-ins unavailable: $msg" -ForegroundColor Red
+      $State.Errors.Add("3b. sign-ins ($type) :: $msg")
+      Add-Coverage "Sign-ins ($type)" 'Missing' -Note 'Needs Entra ID P1 and AuditLog.Read.All (Reports Reader, Security Reader or Global Reader).' -From $SignInIso
+      continue
+    }
+    $earliest = $null
+    foreach ($s in $b.Rows) {
+      $row = ConvertTo-SignInRow $s $type
+      $byId[$row.Id] = $row
+      if ($row.Time -and (-not $earliest -or $row.Time -lt $earliest)) { $earliest = $row.Time }
+    }
+    if ($b.Capped) {
+      # Adapted from probablybot/365-toolkit (MIT, see header): when capped, still pull privileged users in full.
+      foreach ($id in @($State.PrivUserIds.Keys | Select-Object -First 50)) {
+        try { foreach ($s in (Get-SignInBatch $type "userId eq '$id'" 20000).Rows) { $r2 = ConvertTo-SignInRow $s $type; $byId[$r2.Id] = $r2 } } catch { }
+      }
+    }
+    Add-Coverage "Sign-ins ($type)" $(if ($b.Capped) { 'Partial' } else { 'OK' }) -Records @($b.Rows).Count -Note $(if ($b.Capped) { "Capped at $MaxSignIns; oldest data missing. Up to 50 privileged users pulled in full. Raise -MaxSignIns or narrow -SignInDaysBack." } else { '' }) -Earliest $earliest -From $SignInIso
+  }
+  $State.SignIns = @($byId.Values | Sort-Object Time)
+  $State.SignInsByUser = @{}
+  foreach ($s in $State.SignIns) {
+    if (-not $s.UPN) { continue }
+    if (-not $State.SignInsByUser.ContainsKey($s.UPN)) { $State.SignInsByUser[$s.UPN] = [System.Collections.Generic.List[object]]::new() }
+    $State.SignInsByUser[$s.UPN].Add($s)
+  }
+
+  # Responder IPs: where responder accounts signed in successfully in the last 24 hours
+  $now = (Get-Date).ToUniversalTime()
+  foreach ($s in $State.SignIns) {
+    if ($s.ErrorCode -eq 0 -and $s.IP -and $State.Responders.ContainsKey($s.UPN) -and $s.Time -ge $now.AddHours(-24)) { $State.ResponderIps[$s.IP] = 1 }
+  }
+
+  # Adapted from probablybot/365-toolkit (MIT, see header): home countries are learned from successful interactive sign-ins.
+  $okInt = @($State.SignIns | Where-Object { $_.ErrorCode -eq 0 -and $_.Type -eq 'interactiveUser' -and $_.Country })
+  if ($HomeCountries.Count -gt 0) { $State.HomeSet = @($HomeCountries | ForEach-Object { $_.ToUpper() }) }
+  elseif ($okInt.Count -gt 0) {
+    $State.HomeSet = @($okInt | Group-Object Country | Sort-Object Count -Descending | Where-Object { $_.Count / $okInt.Count -ge 0.05 } | Select-Object -First 5 | ForEach-Object { $_.Name })
+    if (-not $State.HomeSet.Count) { $State.HomeSet = @(($okInt | Group-Object Country | Sort-Object Count -Descending | Select-Object -First 1).Name) }
+  }
+  if ($HomeCountries.Count -eq 0 -and $okInt.Count -lt 50) { Add-Coverage 'Home-country learning' 'Partial' -Records $okInt.Count -Note 'Fewer than 50 successful interactive sign-ins. Learned home countries are low confidence; consider -HomeCountries.' -From $SignInIso }
+
+  # Per-user baseline: what each user did BEFORE the incident window (-Since). Users with fewer than 10 baseline sign-ins are not judged.
+  foreach ($s in $State.SignIns) {
+    if ($s.ErrorCode -ne 0 -or -not $s.UPN -or $s.Time -ge $SinceUtc) { continue }
+    if (-not $State.Baseline.ContainsKey($s.UPN)) { $State.Baseline[$s.UPN] = @{ Countries = @{}; Ips = @{}; N = 0 } }
+    $bl = $State.Baseline[$s.UPN]; $bl['N'] = $bl['N'] + 1
+    if ($s.Country) { $bl.Countries[$s.Country] = $true }
+    if ($s.IP) { $bl.Ips[$s.IP] = $true }
+  }
+  if ($State.Baseline.Count -eq 0) { Add-Coverage 'Per-user sign-in baseline' 'Partial' -Note "No sign-ins before -Since ($SinceIso) were retained, so nobody is judged against a personal baseline. Only home-country and behaviour checks apply." -From $SignInIso }
+  # IPs in the normal history of 3 or more users (office or VPN egress) are never turned into leads.
+  $ipUsers = @{}
+  foreach ($k in @($State.Baseline.Keys)) { foreach ($ip in @($State.Baseline[$k].Ips.Keys)) { $ipUsers[$ip] = 1 + [int]$ipUsers[$ip] } }
+  foreach ($ip in @($ipUsers.Keys)) { if ($ipUsers[$ip] -ge 3) { $State.CommonIps[$ip] = 1 } }
+
+  Save-Csv 'entra_signins' @($State.SignIns | Select-Object @{ n = 'TimeUtc'; e = { Format-Utc $_.Time } }, * -ExcludeProperty Time)
+  Write-Host "$($State.SignIns.Count) interactive and non-interactive sign-ins; home countries: $($State.HomeSet -join ', '); responder IPs: $(@($State.ResponderIps.Keys).Count); shared IPs: $($State.CommonIps.Count)"
+  $State.Find['Sign-ins collected'] = $State.SignIns.Count
+
+  # Service principal sign-ins show whether an app credential is actually being used.
+  try {
+    $b = Get-SignInBatch 'servicePrincipal' '' 20000
+    $State.SpSignIns = @(foreach ($s in $b.Rows) {
+        [pscustomobject]@{ Time = (ConvertTo-UtcDt $s.createdDateTime); App = $(if ($s.servicePrincipalName) { $s.servicePrincipalName } else { $s.appDisplayName }); AppId = "$($s.appId)".ToLower()
+                           SpId = "$($s.servicePrincipalId)".ToLower(); IP = $s.ipAddress; Country = $s.location.countryOrRegion; Resource = $s.resourceDisplayName; ErrorCode = [int]$s.status.errorCode } })
+    Add-Coverage 'Sign-ins (service principal)' $(if ($b.Capped) { 'Partial' } else { 'OK' }) -Records $State.SpSignIns.Count -Note $(if ($b.Capped) { 'Capped at 20000.' } else { '' }) -From $SignInIso
+    Save-Csv 'entra_serviceprincipal_signins' @($State.SpSignIns | Select-Object @{ n = 'TimeUtc'; e = { Format-Utc $_.Time } }, * -ExcludeProperty Time)
+  } catch {
+    Write-Host "  service principal sign-ins unavailable: $($_.Exception.Message)" -ForegroundColor Red
+    $State.Errors.Add("3b. sign-ins (servicePrincipal) :: $($_.Exception.Message)")
+    Add-Coverage 'Sign-ins (service principal)' 'Missing' -Note 'Needs Entra ID P1 and AuditLog.Read.All.' -From $SignInIso
+  }
 }
 
 # =====================================================================
@@ -795,7 +1042,9 @@ Invoke-Section '9. Indicators of compromise (read-only detections)' {
       if ($rule.Esc -and ("$($r.Activity) $($r.Changes)" -match $rule.Esc)) { $sev = 'High'; $why += 'high-impact change' }
       if ($r.SuspectIp)      { $sev = 'High'; $why += 'from suspect IP' }
       if ($r.TouchesSuspect) { $sev = 'High'; $why += 'touches suspect principal' }
-      Add-Ioc -Severity $sev -Category $rule.Cat -Mitre $rule.Mitre -Indicator $r.Activity -Time $r.TimeLocal -Who $r.InitiatedBy -Source 'entra_audit' `
+      $cat = $rule.Cat
+      if (Test-Responder $r.InitiatedBy $r.IP) { $sev = 'Info'; $cat = "Responder action: $($rule.Cat)"; $why = @('actor is a responder') }
+      Add-Ioc -Severity $sev -Category $cat -Mitre $rule.Mitre -Indicator $r.Activity -Time $r.TimeLocal -Who $r.InitiatedBy -Source 'entra_audit' `
         -Detail ("ip=$($r.IP); targets=$($r.Targets); changes=$($r.Changes); $($why -join ', ')")
       break
     }
@@ -815,7 +1064,8 @@ Invoke-Section '9. Indicators of compromise (read-only detections)' {
     }
     Save-Csv 'risk_detections' ($rd | ForEach-Object { [pscustomobject]@{ TimeLocal = (ConvertTo-Local $_.detectedDateTime); User = $_.userPrincipalName; Type = $_.riskEventType; Level = $_.riskLevel; State = $_.riskState; IP = $_.ipAddress; City = $_.location.city; Country = $_.location.countryOrRegion } })
     Write-Host "Identity Protection risk detections in window: $($rd.Count)"
-  } catch { Write-Host "  risk detections unavailable (needs Entra ID P2 and a reader role): $($_.Exception.Message)" -ForegroundColor DarkYellow }
+    Add-Coverage 'Identity Protection risk detections' 'OK' -Records $rd.Count -From $SinceIso
+  } catch { Write-Host "  risk detections unavailable (needs Entra ID P2 and a reader role): $($_.Exception.Message)" -ForegroundColor DarkYellow; Add-Coverage 'Identity Protection risk detections' 'Missing' -Note 'Needs Entra ID P2 and IdentityRiskEvent.Read.All.' -From $SinceIso }
   try {
     $ru = @(Get-GraphPaged -Url "$Graph/identityProtection/riskyUsers" -Params @("`$filter=riskState eq 'atRisk' or riskState eq 'confirmedCompromised'", '$top=200') -MaxPages 5)
     foreach ($u in $ru) {
@@ -996,8 +1246,175 @@ Invoke-Section '9. Indicators of compromise (read-only detections)' {
   }
   if ($IocTerms.Count -gt 0) { Write-Host "IOC list: searched $($IocTerms.Count) indicator(s) across audit events, apps, service principals and runbook code." }
 
+  # ---- M. Sign-in behaviour (collected in section 3b) ----
+  # Adapted from probablybot/365-toolkit tenant-breach-hunt (MIT License, see file header): the detection ideas, thresholds and
+  # error-code lists below (device code, token replay, unusual country, impossible travel, MFA fatigue, spray, failure-then-success).
+  # Findings from responder accounts or IPs are downgraded to Info. Leads go to suggested_seeds.txt, never to remediation.
+  function Add-SiIoc {
+    param([string]$Sev, [string]$Cat, [string]$Mitre, [string]$Ind, $Time, [string]$Upn, [string]$Ip, [string]$Detail)
+    if (Test-Responder $Upn $Ip) { $Sev = 'Info'; $Cat = "Responder activity: $Cat" }
+    Add-Ioc -Severity $Sev -Category $Cat -Mitre $Mitre -Indicator $Ind -Time (ConvertTo-Local $Time) -Who $Upn -Source 'entra_signins' -Detail "ip=$Ip; $Detail"
+  }
+  if ($State.SignIns.Count -gt 0) {
+    $win  = @($State.SignIns | Where-Object { $_.Time -ge $SinceUtc })
+    $ok   = @($win | Where-Object { $_.ErrorCode -eq 0 -and $_.UPN })
+    $fail = @($win | Where-Object { $_.ErrorCode -ne 0 })
+    $toolUa = 'python-requests|python/|aiohttp|axios|node-fetch|go-http-client|okhttp|curl/|wget/|libwww|httpclient'
+    Write-Host "Sign-in analysis: $($win.Count) sign-ins in window ($($ok.Count) successful, $($fail.Count) failed); home countries: $($State.HomeSet -join ', ')"
+
+    # Device code flow: a common token-phishing method (also used by CLI tools and shared devices).
+    $ok | Where-Object { $_.Protocol -eq 'deviceCode' } | Group-Object UPN, IP | ForEach-Object {
+      $x = @($_.Group | Sort-Object Time); $f = $x[0]
+      Add-SiIoc 'High' 'Device code sign-in' 'T1528' $f.App $f.Time $f.UPN $f.IP "$($f.City),$($f.Country) count=$($x.Count). Used in token phishing; also used legitimately by CLI tools."
+      if (-not (Test-Home $f.Country) -or -not (Test-InBaseline $f.UPN $f.Country)) { Add-Lead Ip $f.IP "device code sign-in for $($f.UPN) from unusual location" $f.UPN; Add-Lead Account $f.UPN 'device code sign-in from unusual location' }
+    }
+
+    # One session ID used from several countries: stolen token or cookie.
+    $ok | Where-Object { $_.SessionId } | Group-Object SessionId | ForEach-Object {
+      $countries = @($_.Group | ForEach-Object { $_.Country } | Where-Object { $_ } | Select-Object -Unique)
+      if ($countries.Count -lt 2) { return }
+      $x = @($_.Group | Sort-Object Time); $f = $x[0]
+      Add-SiIoc 'High' 'One session used from several countries (token replay)' 'T1539' "session $($_.Name)" $f.Time $f.UPN '' "countries=$($countries -join ','); ips=$(Format-Ips $x)"
+      Add-Lead Account $f.UPN 'session token used from several countries'
+      foreach ($s in $x) { if (-not (Test-Home $s.Country) -or -not (Test-InBaseline $s.UPN $s.Country)) { Add-Lead Ip $s.IP "replayed session of $($s.UPN) ($($s.Country))" $s.UPN } }
+    }
+
+    # Successful sign-ins that Microsoft scored as risky.
+    $ok | Where-Object { $_.Risk -in 'high', 'medium' } | Group-Object UPN, IP | ForEach-Object {
+      $x = @($_.Group | Sort-Object Time); $f = $x[0]
+      Add-SiIoc $(if ($f.Risk -eq 'high') { 'High' } else { 'Medium' }) "Successful sign-in with $($f.Risk) risk" 'T1078.004' $f.App $f.Time $f.UPN $f.IP "$($f.Country) count=$($x.Count)"
+      if ($f.Risk -eq 'high') { Add-Lead Ip $f.IP "high-risk successful sign-in for $($f.UPN)" $f.UPN; Add-Lead Account $f.UPN 'high-risk successful sign-in' }
+    }
+
+    # Unusual country: outside learned home countries, or first seen for this user in the incident window.
+    $ok | Where-Object { $_.Country -and (-not (Test-Home $_.Country) -or -not (Test-InBaseline $_.UPN $_.Country)) } | Group-Object UPN, Country | ForEach-Object {
+      $x = @($_.Group | Sort-Object Time); $f = $x[0]
+      $outsideHome = -not (Test-Home $f.Country); $newForUser = -not (Test-InBaseline $f.UPN $f.Country)
+      $why = @(); if ($outsideHome) { $why += 'outside home countries' }; if ($newForUser) { $why += 'new for this user since the baseline' }
+      Add-SiIoc $(if ((Test-Privileged $f.UPN) -and $outsideHome) { 'High' } else { 'Medium' }) "Successful sign-in from unusual country ($($why -join '; '))" 'T1078.004' $f.Country $f.Time $f.UPN $f.IP "ips=$(Format-Ips $x); apps=$(Format-Apps $x); count=$($x.Count)"
+    }
+
+    # Admins signing in interactively without MFA.
+    $ok | Where-Object { $_.Type -eq 'interactiveUser' -and $_.AuthReq -eq 'singleFactorAuthentication' -and (Test-Privileged $_.UPN) } | Group-Object UPN, App | ForEach-Object {
+      $x = @($_.Group | Sort-Object Time); $f = $x[0]
+      Add-SiIoc 'Medium' 'Admin interactive sign-in without MFA' 'T1078.004' $f.App $x[-1].Time $f.UPN $f.IP "count=$($x.Count); ips=$(Format-Ips $x)"
+    }
+
+    # Scripted or tool user agents used by token-theft kits.
+    $ok | Where-Object { $_.UserAgent -match $toolUa } | Group-Object UPN, UserAgent | ForEach-Object {
+      $x = @($_.Group | Sort-Object Time); $f = $x[0]
+      Add-SiIoc $(if (Test-Privileged $f.UPN) { 'High' } else { 'Medium' }) 'Sign-in from a scripting or tool user agent' 'T1078.004' $f.UserAgent $f.Time $f.UPN $f.IP "count=$($x.Count); apps=$(Format-Apps $x)"
+    }
+
+    # Impossible travel between consecutive successful sign-ins in different countries (over 1000 km/h, 500 km or more).
+    foreach ($upn in @($State.SignInsByUser.Keys)) {
+      $pts = @($State.SignInsByUser[$upn] | Where-Object { $_.ErrorCode -eq 0 -and $null -ne $_.Lat -and $null -ne $_.Lon -and $_.IP -and $_.Country })
+      $hits = [System.Collections.Generic.List[string]]::new(); $firstHit = $null
+      for ($i = 1; $i -lt $pts.Count; $i++) {
+        $p1 = $pts[$i - 1]; $p2 = $pts[$i]
+        if ($p2.Time -lt $SinceUtc -or $p1.IP -eq $p2.IP -or $p1.Country -eq $p2.Country) { continue }
+        $km = Get-DistanceKm $p1.Lat $p1.Lon $p2.Lat $p2.Lon
+        if ($km -lt 500) { continue }
+        $hrs = [math]::Max(0.05, ($p2.Time - $p1.Time).TotalHours)
+        if ($km / $hrs -gt 1000) {
+          if (-not $firstHit) { $firstHit = $p2 }
+          if ($hits.Count -lt 3) { $hits.Add("$($p1.Country)->$($p2.Country) $([int]$km) km in $([math]::Round($hrs, 1)) h ($($p1.IP) -> $($p2.IP))") }
+        }
+      }
+      if ($firstHit) { Add-SiIoc $(if (Test-Privileged $upn) { 'High' } else { 'Medium' }) 'Impossible travel between successful sign-ins' 'T1078.004' ($hits -join ' | ') $firstHit.Time $upn $firstHit.IP 'Non-interactive sign-ins and VPNs can cause false positives.' }
+    }
+
+    # Correct password but MFA not completed, from somewhere the user has never succeeded from.
+    $fail | Where-Object { @(50074, 50076, 500121) -contains $_.ErrorCode -and $_.UPN -and $_.IP } | Where-Object {
+      $known = $State.Baseline.ContainsKey($_.UPN) -and $State.Baseline[$_.UPN].Ips.ContainsKey($_.IP)
+      (-not $known) -and ((-not (Test-Home $_.Country)) -or (-not (Test-InBaseline $_.UPN $_.Country)))
+    } | Group-Object UPN, IP | ForEach-Object {
+      $x = @($_.Group | Sort-Object Time); $f = $x[0]
+      $denied = @($x | Where-Object { $_.ErrorCode -eq 500121 }).Count
+      $sev = if ($denied -gt 0 -or $x.Count -ge 3) { 'High' } else { 'Medium' }
+      Add-SiIoc $sev 'Correct password, MFA not completed, from unfamiliar location' 'T1110' $f.App $f.Time $f.UPN $f.IP "$($f.City),$($f.Country) attempts=$($x.Count); MFA denied=$denied. The password is likely known to someone else."
+      if ($sev -eq 'High') { Add-Lead Ip $f.IP "correct password for $($f.UPN), MFA not completed" $f.UPN; Add-Lead Account $f.UPN 'password appears compromised' }
+    }
+
+    # MFA fatigue: 5 or more MFA denials within an hour.
+    $fail | Where-Object { $_.ErrorCode -eq 500121 -and $_.UPN } | Group-Object UPN | ForEach-Object {
+      $u = $_.Name; $t = @($_.Group | Sort-Object Time); $j = 0; $burst = $null
+      for ($i = 0; $i -lt $t.Count; $i++) {
+        while (($t[$i].Time - $t[$j].Time) -gt [timespan]::FromMinutes(60)) { $j++ }
+        if (($i - $j + 1) -ge 5) { $burst = $t[$i]; break }
+      }
+      if ($burst) {
+        Add-SiIoc 'High' 'MFA fatigue: 5+ MFA failures within an hour' 'T1621' $u $burst.Time $u $burst.IP "ips=$(Format-Ips $t)"
+        Add-Lead Account $u 'repeated MFA prompts (push fatigue)'
+        $after = @($State.SignInsByUser[$u] | Where-Object { $_.ErrorCode -eq 0 -and $_.Time -gt $burst.Time -and $_.Time -lt $burst.Time.AddHours(2) }) | Select-Object -First 1
+        if ($after -and -not (Test-InBaseline $u $after.Country)) {
+          Add-SiIoc 'High' 'Success shortly after MFA fatigue burst' 'T1621' $after.App $after.Time $u $after.IP $after.Country
+          Add-Lead Ip $after.IP "success after MFA fatigue for $u" $u
+        }
+      }
+    }
+
+    # Password spray, brute force, and success after a failure burst.
+    $credFail = @($fail | Where-Object { $_.ErrorCode -in 50126, 50053, 50057, 50055, 50034 })
+    $credFail | Where-Object { $_.IP } | Group-Object IP | ForEach-Object {
+      $users = @($_.Group | ForEach-Object { $_.UPN } | Where-Object { $_ } | Select-Object -Unique)
+      if ($users.Count -ge 10) {
+        $t = @($_.Group | Sort-Object Time)
+        Add-SiIoc 'High' 'Password spray from one IP' 'T1110.003' $_.Name $t[0].Time '' $_.Name "$($users.Count) accounts targeted; $($_.Count) failures"
+        Add-Lead Ip $_.Name "password spray against $($users.Count) accounts"
+      }
+    }
+    $credFail | Where-Object { $_.UPN } | Group-Object UPN | ForEach-Object {
+      $u = $_.Name; $t = @($_.Group | Sort-Object Time)
+      if ($t.Count -ge $FailedSignInThreshold) { Add-SiIoc 'Medium' 'Repeated failed sign-ins (brute force or lockout)' 'T1110' $u $t[0].Time $u '' "failures=$($t.Count); ips=$(Format-Ips $t)" }
+      if ($t.Count -ge 10) {
+        $after = @($State.SignInsByUser[$u] | Where-Object { $_.ErrorCode -eq 0 -and $_.Time -gt $t[-1].Time -and $_.Time -lt $t[-1].Time.AddHours(2) }) | Select-Object -First 1
+        $knownIp = $after -and $State.Baseline.ContainsKey($u) -and $State.Baseline[$u].Ips.ContainsKey("$($after.IP)")
+        if ($after -and (-not (Test-Home $after.Country) -or -not (Test-InBaseline $u $after.Country) -or -not $knownIp)) {
+          Add-SiIoc 'High' 'Success shortly after failure burst' 'T1110' $after.App $after.Time $u $after.IP "$($t.Count) failures, then success from $($after.Country)"
+          Add-Lead Ip $after.IP "success after failure burst for $u" $u; Add-Lead Account $u 'success after failure burst'
+        }
+      }
+    }
+
+    # Blocked by Conditional Access from outside home countries: shows who is being targeted.
+    $fail | Where-Object { $_.ErrorCode -eq 53003 -and $_.UPN -and -not (Test-Home $_.Country) } | Group-Object UPN | ForEach-Object {
+      $t = @($_.Group | Sort-Object Time)
+      Add-SiIoc 'Low' 'Blocked by Conditional Access from outside home countries' 'T1078.004' $_.Name $t[0].Time $_.Name '' "attempts=$($t.Count); ips=$(Format-Ips $t)"
+    }
+  } else { Write-Host "Sign-in analysis skipped: no sign-ins were collected (see coverage.csv)." -ForegroundColor DarkYellow }
+
+  # Service principal sign-ins: is an app credential added in the window being used?
+  if ($State.SpSignIns.Count -gt 0) {
+    $State.SpSignIns | Where-Object { $_.Time -ge $SinceUtc -and $_.ErrorCode -eq 0 -and $State.NewCredAppIds.ContainsKey($_.AppId) } | Group-Object AppId, IP | ForEach-Object {
+      $x = @($_.Group | Sort-Object Time); $f = $x[0]
+      Add-SiIoc 'High' 'App with a credential added in the window is signing in' 'T1078.004' $f.App $f.Time $f.AppId $f.IP "$($f.Country); resource=$($f.Resource); count=$($x.Count). Check whether this is the legitimate workload."
+      if (-not (Test-Home $f.Country)) { Add-Lead Ip $f.IP "new app credential used by $($f.App) from $($f.Country)" }
+    }
+    $State.SpSignIns | Where-Object { $_.Time -ge $SinceUtc -and $_.ErrorCode -eq 0 -and $_.Country -and -not (Test-Home $_.Country) } | Group-Object AppId, Country | ForEach-Object {
+      $x = @($_.Group | Sort-Object Time); $f = $x[0]
+      $sp = $spById["$($f.SpId)"]
+      if ($sp -and $sp.appOwnerOrganizationId -eq $tenantId) {
+        Add-SiIoc 'Medium' 'Tenant-owned app signing in from outside home countries' 'T1078.004' $f.App $f.Time $f.AppId $f.IP "$($f.Country); ips=$(Format-Ips $x); count=$($x.Count)"
+      }
+    }
+  }
+
+  # Leads for the next pass. Never applied automatically.
+  $seedLines = @('# Leads from sign-in analysis. NOT applied automatically and never used for remediation.',
+    '# Review each one. If you confirm it, re-run with: -SuspectIps <ips> -SuspectIds <accounts>', '')
+  $seedLines += '# IPs'
+  foreach ($k in ($State.LeadIps.Keys | Sort-Object)) { $seedLines += "$k    # $($State.LeadIps[$k] -join '; ')" }
+  $seedLines += ''; $seedLines += '# Accounts'
+  foreach ($k in ($State.LeadAccounts.Keys | Sort-Object)) { $seedLines += "$k    # $($State.LeadAccounts[$k] -join '; ')" }
+  if ($State.CommonIps.Count -gt 0) { $seedLines += ''; $seedLines += '# Shared IPs (in 3+ users baselines, e.g. office or VPN). Never turned into leads:'; foreach ($k in ($State.CommonIps.Keys | Sort-Object | Select-Object -First 50)) { $seedLines += "# $k" } }
+  $seedLines | Set-Content (Join-Path $Out 'suggested_seeds.txt')
+  Write-Host "Leads for the next pass: $($State.LeadIps.Count) IP(s), $($State.LeadAccounts.Count) account(s) -> suggested_seeds.txt (not applied)." -ForegroundColor Yellow
+  $State.Find['Leads: IPs (suggested_seeds.txt)']      = $State.LeadIps.Count
+  $State.Find['Leads: accounts (suggested_seeds.txt)'] = $State.LeadAccounts.Count
+
   # ---- Report ----
-  $order = @{ 'High' = 0; 'Medium' = 1; 'Low' = 2 }
+  $order = @{ 'High' = 0; 'Medium' = 1; 'Low' = 2; 'Info' = 3 }
   $ioc = @($State.Ioc | Sort-Object @{ Expression = { $order["$($_.Severity)"] } }, Time)
   Save-Csv 'ioc_findings' $ioc
   Write-Host "`nIOC findings by category (all severities; full detail in ioc_findings.csv):" -ForegroundColor Yellow
@@ -1006,10 +1423,11 @@ Invoke-Section '9. Indicators of compromise (read-only detections)' {
     [pscustomobject]@{ Severity = $f.Severity; Category = $f.Category; Mitre = $f.Mitre; Count = $_.Count }
   } | Format-Table -AutoSize -Wrap
   Write-Host "HIGH and MEDIUM findings (first 100):" -ForegroundColor Yellow
-  $ioc | Where-Object { $_.Severity -ne 'Low' } | Select-Object -First 100 | Format-Table Severity, Category, Time, Who, Indicator -AutoSize -Wrap
+  $ioc | Where-Object { $_.Severity -in 'High', 'Medium' } | Select-Object -First 100 | Format-Table Severity, Category, Time, Who, Indicator -AutoSize -Wrap
   $State.Find['IOC findings: High']   = @($ioc | Where-Object { $_.Severity -eq 'High' }).Count
   $State.Find['IOC findings: Medium'] = @($ioc | Where-Object { $_.Severity -eq 'Medium' }).Count
   $State.Find['IOC findings: Low (inventory)'] = @($ioc | Where-Object { $_.Severity -eq 'Low' }).Count
+  $State.Find['IOC findings: Info (responder actions)'] = @($ioc | Where-Object { $_.Severity -eq 'Info' }).Count
 }
 
 # =====================================================================
@@ -1155,6 +1573,12 @@ Write-Host "`n=== SUMMARY ===" -ForegroundColor Green
 $sum = $State.Find.GetEnumerator() | ForEach-Object { [pscustomobject]@{ Finding = $_.Key; Value = $_.Value } }
 $sum | Format-Table -AutoSize
 $sum | Out-String | Set-Content (Join-Path $Out 'SUMMARY.txt')
+Save-Csv 'coverage' @($State.Coverage)
+$gaps = @($State.Coverage | Where-Object { $_.Status -ne 'OK' })
+if ($gaps.Count -gt 0) {
+  Write-Host "`nCOVERAGE GAPS (an empty result for these does NOT mean clean; full list in coverage.csv):" -ForegroundColor Yellow
+  $gaps | Format-Table Source, Status, Records, Note -AutoSize -Wrap
+}
 if ($State.Errors.Count -gt 0) {
   Write-Host "Sections with errors (permissions are the usual cause):" -ForegroundColor Yellow
   $State.Errors | ForEach-Object { Write-Host "  $_" }
@@ -1172,5 +1596,26 @@ Next steps to consider manually (not automated):
   - Treat the evidence folder as sensitive: it can contain runbook code and identifiers. Download it, then delete it from Cloud Shell.
 "@
 Stop-Transcript | Out-Null
+
+# Chain of custody: run manifest and SHA-256 of every file in the evidence folder (taken before the zip is made).
+$manifest = [ordered]@{
+  tool = 'TenantIR_Script.ps1'
+  scriptSha256 = $(try { (Get-FileHash -Algorithm SHA256 -LiteralPath $PSCommandPath).Hash } catch { '' })
+  startedUtc = $RunStartUtc.ToString('yyyy-MM-ddTHH:mm:ssZ'); finishedUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+  operator = "$($me.userPrincipalName)"; operatorObjectId = "$($me.id)"; tenantId = "$tenantId"
+  windowStartUtc = $SinceIso; signInWindowStartUtc = $SignInIso; timeZone = $TimeZoneId
+  parameters = $BoundParams
+  responders = @($State.Responders.Keys); homeCountries = @($State.HomeSet)
+  powershell = $PSVersionTable.PSVersion.ToString()
+  coverageGaps = @($State.Coverage | Where-Object { $_.Status -ne 'OK' } | ForEach-Object { "$($_.Source): $($_.Status)" })
+  errors = @($State.Errors); findings = $State.Find
+}
+$manifest | ConvertTo-Json -Depth 6 | Set-Content (Join-Path $Out 'run_manifest.json') -Encoding UTF8
+$hashFile = Join-Path $Out 'hashes.sha256'
+Remove-Item $hashFile -ErrorAction SilentlyContinue
+Get-ChildItem -Path $Out -Recurse -File | Where-Object { $_.FullName -ne $hashFile } | Sort-Object FullName | ForEach-Object {
+  "{0}  {1}" -f (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLower(), $_.FullName.Substring($Out.Length).TrimStart('\', '/')
+} | Set-Content $hashFile -Encoding ASCII
+Write-Host "Run manifest: run_manifest.json   Hashes: hashes.sha256 (SHA-256 of every evidence file)"
 Compress-Archive -Path $Out -DestinationPath "$Out.zip" -Force
 Write-Host "`nEvidence: $Out.zip  (Cloud Shell > Manage files > Download, then delete it from Cloud Shell)" -ForegroundColor Green
