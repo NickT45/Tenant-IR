@@ -21,6 +21,7 @@ Run it once per tenant. It collects evidence into a zip and prints what looks wr
 | Azure Cloud Shell, PowerShell mode | The script is written for it (Linux PowerShell, Azure CLI signed in) |
 | A Global Administrator you trust | Do **not** use a suspected or compromised account |
 | Global Reader, or Security Reader plus Reports Reader | Entra audit log, sign-ins, policies |
+| Global Reader (or `RoleManagement.Read.Directory`) | PIM-eligible and active directory role assignments. Eligibility needs Entra ID P2 or Governance; if the query fails the script records it in `errors.txt` |
 | Reader on every subscription | Inventory, change history, role assignments |
 | Owner or User Access Administrator | Only for `-RemoveRootAssignments` |
 | Contributor or Owner | Only for `-DeleteMaliciousResources` (deleting resources and groups, writing the review tag) |
@@ -192,6 +193,8 @@ Everything lands in `$HOME/TenantIR_<tenantId>_<timestamp>/` and is zipped next 
 | `apps_created_in_window.csv`, `serviceprincipals_created_in_window.csv`, `app_credentials_added_in_window.csv` | New apps, new service principals, new credentials |
 | `oauth_consent_grants_all.csv`, `app_role_assignments_new_or_suspect.csv` | Delegated consent and application permissions |
 | `recycle_bin_deleted_in_window.csv`, `directory_role_members.csv` | Deleted objects and privileged role members |
+| `directory_role_assignments_pim.csv` | Entra role assignments from the role management API: active and PIM-eligible, with start/end times and flags (`NON-USER`, `SUSPECT`, `NEW-IN-WINDOW`, `ELIGIBLE-ONLY`) |
+| `privileged_accounts.csv` | One row per principal holding a privileged Entra role, with active and eligible roles side by side |
 | `signins_from_suspect_ips.csv` | Sign-ins from `-SuspectIps` (ErrorCode 0 is success) |
 | `rbac_root_scope.csv`, `rbac_all_subscriptions.csv` | Role assignments with flags |
 | `resources_created_in_window.csv`, `resource_creators.csv` | Creates and who made them |

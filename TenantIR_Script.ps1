@@ -339,17 +339,79 @@ Invoke-Section '2. Entra applications, service principals, consent, recycle bin'
   $roleRows | Format-Table -AutoSize -Wrap
   Save-Csv 'app_role_assignments_new_or_suspect' $roleRows
 
-  $dr = @(Get-GraphPaged -Url "$Graph/directoryRoles" -MaxPages 5)
+  # ---- Directory role members (active/legacy view). Failures are reported, not swallowed. ----
+  $dr = @(Get-GraphPaged -Url "$Graph/directoryRoles" -MaxPages 50)
   $drRows = foreach ($role in $dr) {
     try {
-      foreach ($m in @(Get-GraphPaged -Url "$Graph/directoryRoles/$($role.id)/members" -MaxPages 3)) {
+      foreach ($m in @(Get-GraphPaged -Url "$Graph/directoryRoles/$($role.id)/members" -MaxPages 50)) {
         [pscustomobject]@{ Role = $role.displayName; Member = "$($m.displayName) $($m.userPrincipalName)".Trim(); Type = $m.'@odata.type'.Split('.')[-1]; ObjectId = $m.id; Flag = $(if ($m.'@odata.type' -notmatch 'user') { 'NON-USER MEMBER' } elseif ((Test-Flagged $m.id) -or (Test-Flagged $m.userPrincipalName)) { 'SUSPECT' } else { '' }) }
       }
-    } catch { }
+    } catch {
+      $msg = "Directory role member lookup failed for '$($role.displayName)': $($_.Exception.Message)"
+      Write-Host "  $msg" -ForegroundColor Red
+      $State.Errors.Add("2. role members :: $msg")
+    }
   }
   Save-Csv 'directory_role_members' $drRows
   Write-Host "Directory role members (flagged only):" -ForegroundColor Yellow
   @($drRows | Where-Object { $_.Flag }) | Format-Table -AutoSize
+
+  # ---- Entra role assignments via the role management API: includes PIM-eligible admins and
+  #      assignments with start/end times. /directoryRoles/members cannot show eligible-only admins. ----
+  $pimRows = @()
+  $pimOk = @{ Active = $false; Eligible = $false }
+  foreach ($kind in 'Active', 'Eligible') {
+    $path = if ($kind -eq 'Active') { 'roleAssignmentScheduleInstances' } else { 'roleEligibilitySchedules' }
+    try {
+      $items = @(Get-GraphPaged -Url "$Graph/roleManagement/directory/$path" -Params @('$expand=principal,roleDefinition', '$top=500') -MaxPages 50)
+      $pimOk[$kind] = $true
+      foreach ($i in $items) {
+        $pr = $i.principal
+        $ptype = if ($pr.'@odata.type') { $pr.'@odata.type'.Split('.')[-1] } else { 'unknown' }
+        $who = if ($pr) { "$($pr.displayName) $($pr.userPrincipalName)".Trim() } else { Resolve-Label $i.principalId }
+        $start = if ($i.startDateTime) { $i.startDateTime } else { $i.createdDateTime }
+        $flags = @()
+        if ($ptype -ne 'user') { $flags += 'NON-USER' }
+        if ((Test-Flagged $i.principalId) -or (Test-Flagged $pr.userPrincipalName)) { $flags += 'SUSPECT' }
+        if (Test-Since $start) { $flags += 'NEW-IN-WINDOW' }
+        if ($kind -eq 'Eligible' -and $flags.Count -gt 0) { $flags += 'ELIGIBLE-ONLY' }
+        if (($i.scheduleInfo.expiration.type -eq 'noExpiration') -or ($kind -eq 'Eligible' -and $null -eq $i.endDateTime -and -not $i.scheduleInfo)) { $flags += 'NO-EXPIRY' }
+        $pimRows += [pscustomobject]@{
+          Kind = $kind; Role = $i.roleDefinition.displayName; Member = $who; Type = $ptype; ObjectId = $i.principalId
+          AssignmentType = $i.assignmentType; MemberType = $i.memberType; StartLocal = (ConvertTo-Local $start); EndLocal = (ConvertTo-Local $i.endDateTime)
+          DirectoryScope = $i.directoryScopeId; Flags = ($flags | Select-Object -Unique) -join ','
+        }
+      }
+    } catch {
+      $msg = "Role management query ($path) failed: $($_.Exception.Message). PIM-eligible admins may be missing. Needs RoleManagement.Read.Directory (or Global Reader / Security Reader) and, for eligibility, Entra ID P2 or Governance."
+      Write-Host "  $msg" -ForegroundColor Red
+      $State.Errors.Add("2. PIM :: $msg")
+    }
+  }
+  Save-Csv 'directory_role_assignments_pim' $pimRows
+  $privPat = 'Global Administrator|Privileged Role Administrator|Privileged Authentication Administrator|Application Administrator|Cloud Application Administrator|Exchange Administrator|User Administrator|Authentication Administrator|Security Administrator|Conditional Access Administrator|Hybrid Identity Administrator|Partner Tier\d Support|Helpdesk Administrator|Password Administrator'
+
+  # Unified, de-duplicated privileged account list: one row per principal with every role and how it is held.
+  $privAcct = $pimRows | Where-Object { $_.Role -match $privPat } | Group-Object ObjectId | ForEach-Object {
+    $g = @($_.Group)
+    [pscustomobject]@{
+      Member = $g[0].Member; Type = $g[0].Type; ObjectId = $g[0].ObjectId
+      ActiveRoles = (@($g | Where-Object { $_.Kind -eq 'Active' } | ForEach-Object { $_.Role } | Sort-Object -Unique) -join '; ')
+      EligibleRoles = (@($g | Where-Object { $_.Kind -eq 'Eligible' } | ForEach-Object { $_.Role } | Sort-Object -Unique) -join '; ')
+      Flags = (@($g | ForEach-Object { $_.Flags -split ',' } | Where-Object { $_ } | Sort-Object -Unique) -join ',')
+    }
+  }
+  Save-Csv 'privileged_accounts' @($privAcct)
+  Write-Host "Privileged accounts (all privileged roles, active and PIM-eligible): $(@($privAcct).Count)" -ForegroundColor Yellow
+  @($privAcct) | Sort-Object Member | Format-Table Member, Type, ActiveRoles, EligibleRoles, Flags -AutoSize -Wrap
+  $pimFlagged = @($pimRows | Where-Object { $_.Flags })
+  Write-Host "Role assignments flagged (non-user, suspect, new in window, eligible-only): $($pimFlagged.Count)" -ForegroundColor Yellow
+  $pimFlagged | Format-Table Kind, Role, Member, Type, StartLocal, Flags -AutoSize -Wrap
+  foreach ($f in ($pimFlagged | Where-Object { $_.Flags -match 'SUSPECT|NEW-IN-WINDOW' })) {
+    Add-Ioc -Severity $(if ($f.Flags -match 'SUSPECT' -or $f.Role -match $privPat) { 'High' } else { 'Medium' }) -Category "Directory role assignment ($($f.Kind))" -Mitre 'T1098.003' -Indicator $f.Role -Time $f.StartLocal -Who $f.Member -Source 'directory_role_assignments_pim' -Detail "type=$($f.Type); flags=$($f.Flags); assignmentType=$($f.AssignmentType); end=$($f.EndLocal)"
+  }
+  $State.Find['Privileged accounts (active + eligible)']   = @($privAcct).Count
+  $State.Find['PIM-eligible assignments to privileged roles'] = @($pimRows | Where-Object { $_.Kind -eq 'Eligible' -and $_.Role -match $privPat }).Count
   $State.Find['New apps in window']                = $newApps.Count
   $State.Find['New service principals in window']  = $newSps.Count
   $State.Find['  of which third-party']            = @($newSpRows | Where-Object { $_.ThirdParty }).Count
